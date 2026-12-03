@@ -23,4 +23,10 @@ rec="$top/.agents/bin/task-record-check"
 if [ -f "$rec" ]; then
   printf '%s\n' "$refs" | "$py" "$rec" "$@" || exit $?
 fi
+# Kit 44: .agents/bin/secret-push-check refuses a push whose new objects carry a high-confidence
+# credential shape (tokens, API keys, private keys), so a secret is stopped before it leaves the machine.
+sec="$top/.agents/bin/secret-push-check"
+if [ -f "$sec" ]; then
+  printf '%s\n' "$refs" | "$py" "$sec" --hook "$@" || exit $?
+fi
 exit 0

@@ -24,7 +24,12 @@ runs the checks on the machine, and lands as one squashed commit on main.
 2. **One session, one worktree, one branch.** A session worktree lives in one of two places
    and nowhere else. A worktree the kit makes (`session start <task>`) is a sibling of the
    primary checkout named `<repo>-wt-<task>`, on branch `agent/<provider>/<yyyy-mm-dd>-<task>`,
-   cut from `origin/main`. A worktree the Claude desktop app makes when a session opens from
+   cut from `origin/main`. A repository whose parent folder sits outside the governed tree names
+   a folder inside its own checkout as `worktree_home` in `.agents/repository-policy.json` (kit
+   43), and the kit makes the same `<repo>-wt-<task>` there instead: the Workspaces root repo
+   uses `.worktrees`, because its sibling would land in the home folder, outside every placement
+   rule. The folder must stay inside the checkout and be one git ignores, or `start` refuses
+   before anything is created. A worktree the Claude desktop app makes when a session opens from
    the repo's own folder lives at `<repo>/.claude/worktrees/<name>`, on the app's branch name;
    it is already isolated and gitignored, and it is the worktree that session uses. Inside it,
    `session start <task> --here` writes the task file and handoff of rule 3 without cutting a
@@ -190,9 +195,16 @@ under `pre_land` in `.agents/repository-policy.json`, each entry
 interpreter running `session`; a relative path is relative to the worktree. `session land` runs
 them in the session worktree, in order, on the tree that would land: after the rebase onto
 `origin/main` and the audit, before the portability check and the push, and again whenever
-another session lands first and the land rebases a second time. A command that exits non-zero,
-or outlives its timeout (it is killed with its whole process group), stops the land with exit
-status 1: nothing is pushed, and the branch and the worktree stay as they were. The last 40
+another session lands first and the land rebases a second time. A command that exits non-zero
+stops the land with exit status 1: nothing is pushed, and the branch and the worktree stay as
+they were. A command that outlives its timeout is killed with its whole process group and run
+again (kit 45), up to `SESSION_PRE_LAND_RETRIES` more times (default 2) after a pause of
+`SESSION_PRE_LAND_RETRY_PAUSE_S` seconds (default 120): a timeout on a loaded machine has found
+nothing wrong, and on 2026-12-02 Cast's gate timed out at a load average near 110, stopped an
+unattended run, and passed unchanged two hours later. A command that stops itself at an inner
+time limit says so by exiting 75 (EX_TEMPFAIL, "could not finish judging") and is retried the
+same way. Only when every attempt times out does the land stop, with exit status 1, as for a
+failure. The last 40
 lines of its output are shown either way. A policy file that does not parse, or an entry with
 no name, no `run` list or a timeout outside 1 to 1800 seconds, stops the land too, so a broken
 declaration never turns the gate off without a word. The default is none (`"pre_land": []`).

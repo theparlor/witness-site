@@ -269,6 +269,37 @@ def policy(root):
         return {}
 
 
+WORKTREE_HOME_KEY = "worktree_home"
+
+
+def worktree_home(primary):
+    """Kit 43: the folder `start` and `resume` cut a session worktree in. With no worktree_home in
+    .agents/repository-policy.json it is the primary checkout's parent, so the worktree is the sibling
+    <repo>-wt-<task> every kit before made. A repository whose parent folder sits outside the governed tree names a
+    folder inside its own checkout instead: the Workspaces root repo, whose sibling would land in the home folder,
+    outside every placement rule and every indexing exclusion (2026-11-24, two stranded Almanac landings there),
+    uses ".worktrees". The value is a path relative to the checkout that stays inside it, and git must ignore it,
+    so a session never shows in the primary's status; anything else refuses before anything is created. The
+    worktree keeps its <repo>-wt-<task> name either way, so every reader of these names reads it alike."""
+    v = policy(primary).get(WORKTREE_HOME_KEY)
+    if v is None or v == "":
+        return primary.parent
+    where = f".agents/repository-policy.json {WORKTREE_HOME_KEY}"
+    if not isinstance(v, str) or os.path.isabs(v) or v.startswith("~"):
+        sys.exit(f"session: {where} must be a folder relative to the checkout, such as \".worktrees\"; it is {v!r}. "
+                 "Nothing was created")
+    home = Path(os.path.normpath(primary / v))
+    root = primary.resolve()
+    if home.resolve() == root or root not in home.resolve().parents:
+        sys.exit(f"session: {where} {v!r} must name a folder inside the checkout. Nothing was created")
+    probe = os.path.relpath(home / "probe", primary)
+    r = subprocess.run(["git", "-C", str(primary), "check-ignore", "-q", "--", probe], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"session: {where} {v!r} is not a folder git ignores, so a worktree there would show in the "
+                 f"primary checkout's status; add /{v.strip('/')}/ to .gitignore and start again. Nothing was created")
+    return home
+
+
 def task_files(root):
     d = root / ".agents" / "tasks"
     return sorted(d.glob("*.json")) if d.is_dir() else []
@@ -575,6 +606,9 @@ def cmd_commit_guard(a):
 PRE_LAND_TIMEOUT = 300       # seconds, for an entry that names none
 PRE_LAND_TIMEOUT_MAX = 1800  # a land is not a place for a long suite
 PRE_LAND_TAIL = 40           # lines of a command's output the land shows
+PRE_LAND_TIMEOUT_RETRIES = 2  # kit 45: a pre-land check that times out runs again this many times (a failure never)
+PRE_LAND_RETRY_PAUSE_S = 120  # and waits this long first, so a loaded machine can settle
+PRE_LAND_TEMPFAIL = 75        # a check that exits EX_TEMPFAIL could not finish judging (its own timeout): retried too
 
 
 def pre_land_commands(top):
@@ -617,40 +651,72 @@ def pre_land_commands(top):
     return out
 
 
+def _pre_land_int(var, default):
+    try:
+        return max(0, int(float(os.environ.get(var, default))))
+    except ValueError:
+        return default
+
+
 def run_pre_land(top, commands):
     """Run each pre-land command in the worktree, in order, and stop the land (exit status 1, never 3, which
     callers read as a rebase conflict) at the first that exits non-zero or outlives its timeout. The last
     PRE_LAND_TAIL lines of its output are shown whichever way it ends. A command that times out is killed
-    with its whole process group, so a test runner's children do not outlive the land."""
+    with its whole process group, so a test runner's children do not outlive the land.
+
+    Kit 45: a timeout is retried, a failure is not. A check that outlives its limit on a loaded machine has
+    not found anything wrong; on 2026-12-02 Cast's gate (1332 tests, 2 to 4 minutes on a quiet machine)
+    timed out at 480 s at a load average near 110, stopped an unattended archetype run with 11 of 39 left,
+    and passed unchanged when landed again two hours later. So a timed-out command runs again, up to
+    SESSION_PRE_LAND_RETRIES more times (default 2), after a pause of SESSION_PRE_LAND_RETRY_PAUSE_S seconds
+    (default 120) that lets the load settle; a command that exits non-zero refuses at once, as before. A command
+    that hits its own inner time limit and exits 75 (EX_TEMPFAIL, "could not finish judging") is retried the same
+    way: Cast's gate stops its pytest at 420 s, inside the kit's 480 s, and that is the timeout that bit."""
+    retries = _pre_land_int("SESSION_PRE_LAND_RETRIES", PRE_LAND_TIMEOUT_RETRIES)
+    pause = _pre_land_int("SESSION_PRE_LAND_RETRY_PAUSE_S", PRE_LAND_RETRY_PAUSE_S)
     for name, argv, limit in commands:
-        started = time.monotonic()
-        try:
-            proc = subprocess.Popen(argv, cwd=top, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    env=dict(os.environ, SESSION_PRE_LAND=name), start_new_session=True)
-        except OSError as e:
-            EVENT["attrs"].update(reason="pre_land", pre_land=name[:80])
-            sys.exit(f"session: pre-land check {name!r} failed (it could not start: {e}); fix it and land again")
-        try:
-            output, _ = proc.communicate(timeout=limit)
-            why = f"exit {proc.returncode}"
-        except subprocess.TimeoutExpired:
+        for attempt in range(retries + 1):
+            started = time.monotonic()
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            output, _ = proc.communicate()
-            why = f"timed out after {limit:g} s"
-        lines = (output or "").strip().splitlines()
-        if lines:
-            print(f"pre-land check {name!r}:" + ("" if len(lines) <= PRE_LAND_TAIL else f" (last {PRE_LAND_TAIL} lines)"))
-            print("\n".join("  " + x for x in lines[-PRE_LAND_TAIL:]))
-        if why == "exit 0":
-            print(f"pre-land check {name!r} passed ({time.monotonic() - started:.1f} s)")
-            EVENT["attrs"]["pre_land_passed"] = EVENT["attrs"].get("pre_land_passed", 0) + 1
-            continue
-        EVENT["attrs"].update(reason="pre_land", pre_land=name[:80])
-        sys.exit(f"session: pre-land check {name!r} failed ({why}); fix it and land again (the repository's own "
-                 "gate, declared under pre_land in .agents/repository-policy.json)")
+                proc = subprocess.Popen(argv, cwd=top, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        env=dict(os.environ, SESSION_PRE_LAND=name), start_new_session=True)
+            except OSError as e:
+                EVENT["attrs"].update(reason="pre_land", pre_land=name[:80])
+                sys.exit(f"session: pre-land check {name!r} failed (it could not start: {e}); fix it and land again")
+            try:
+                output, _ = proc.communicate(timeout=limit)
+                why = f"exit {proc.returncode}"
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                output, _ = proc.communicate()
+                why = f"timed out after {limit:g} s"
+            lines = (output or "").strip().splitlines()
+            if lines:
+                print(f"pre-land check {name!r}:" + ("" if len(lines) <= PRE_LAND_TAIL else f" (last {PRE_LAND_TAIL} lines)"))
+                print("\n".join("  " + x for x in lines[-PRE_LAND_TAIL:]))
+            if why == "exit 0":
+                print(f"pre-land check {name!r} passed ({time.monotonic() - started:.1f} s)"
+                      + (f" on attempt {attempt + 1}" if attempt else ""))
+                EVENT["attrs"]["pre_land_passed"] = EVENT["attrs"].get("pre_land_passed", 0) + 1
+                break
+            if why == f"exit {PRE_LAND_TEMPFAIL}":  # the check says it could not judge (its own timeout): retry
+                why = f"exit {PRE_LAND_TEMPFAIL}, the check could not finish judging (EX_TEMPFAIL)"
+            retryable = why.startswith("timed out") or why.startswith(f"exit {PRE_LAND_TEMPFAIL}")
+            if retryable and attempt < retries:
+                EVENT["attrs"]["pre_land_timeouts"] = EVENT["attrs"].get("pre_land_timeouts", 0) + 1
+                print(f"pre-land check {name!r} {why} (attempt {attempt + 1} of {retries + 1}): a timeout is not a "
+                      f"failing check; running it again in {pause} s", flush=True)
+                time.sleep(pause)
+                continue
+            EVENT["attrs"].update(reason="pre_land", pre_land=name[:80])
+            if retryable:
+                EVENT["attrs"]["pre_land_timeouts"] = EVENT["attrs"].get("pre_land_timeouts", 0) + 1
+                why += f" on each of {retries + 1} attempts"
+            sys.exit(f"session: pre-land check {name!r} failed ({why}); fix it and land again (the repository's own "
+                     "gate, declared under pre_land in .agents/repository-policy.json)")
 
 
 def portability_check(top):
@@ -1264,13 +1330,14 @@ def cmd_start(a):
         disk_guard(primary, top, None, adopt=True)
     else:
         branch = f"agent/{provider}/{person}/{name}" if person else f"agent/{provider}/{name}"
-        wt = primary.parent / (f"{primary.name}-wt-{name}@{person}" if person else f"{primary.name}-wt-{name}")
+        wt = worktree_home(primary) / (f"{primary.name}-wt-{name}@{person}" if person else f"{primary.name}-wt-{name}")
         if wt.exists():
             sys.exit(f"session: {wt} already exists; pick another task name or `cd` there")
         name_in_use_check(primary, base, branch, tid, a.task)  # kit 39: before anything is created
         base_commit = git(primary, "rev-parse", "--short", f"origin/{base}")
         if a.batch:
             batch_guard(primary, f"origin/{base}", a.batch)  # kit 41: a batch lane is queued above the floor
+        wt.parent.mkdir(parents=True, exist_ok=True)  # kit 43: a worktree_home inside the checkout may not exist yet
         disk_guard(primary, wt.parent, f"origin/{base}", adopt=False)
         claimed = claim_at_start(primary, branch, tid, a.task, person)  # kit 40: the last step before anything is created
         try:
@@ -1378,7 +1445,7 @@ def cmd_resume(a):
     person = person_slug(primary)
     tid = f"{today}-{provider}-{task.removeprefix(today + '-')}" + (f"@{person}" if person else "")
     branch = f"agent/{provider}/{person}/{name}" if person else f"agent/{provider}/{name}"
-    wt = primary.parent / (f"{primary.name}-wt-{name}@{person}" if person else f"{primary.name}-wt-{name}")
+    wt = worktree_home(primary) / (f"{primary.name}-wt-{name}@{person}" if person else f"{primary.name}-wt-{name}")
     EVENT["attrs"].update(person_set=bool(person), resumed_own=bool(t.get("mine")))
     if wt.exists():
         sys.exit(f"session: {wt} already exists; pick another name with --as")
@@ -1386,6 +1453,7 @@ def cmd_resume(a):
         sys.exit("session: resume makes a new attempt under a name of its own, and that is the earlier attempt's "
                  "branch; pick another name with --as. Nothing was created")
     name_in_use_check(primary, base, branch, tid, task)
+    wt.parent.mkdir(parents=True, exist_ok=True)  # kit 43: a worktree_home inside the checkout may not exist yet
     disk_guard(primary, wt.parent, tip, adopt=False)
     claimed = claim_at_start(primary, branch, tid, task, person)
     try:
