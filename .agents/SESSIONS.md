@@ -518,6 +518,26 @@ an error leaves the index as it was, prints one note, reports `signal_stub: erro
 the land goes on. Treat a stub like any signal: triage it, raise its severity, or resolve it with
 `upstream_control_path` and `catch_mechanism`.
 
+### The handoff is filled and checked when a land closes it (kit 47)
+
+On 2026-12-14 a count of four repositories' handoffs found most of them landed with `Changed paths` blank
+(between 57 and 74 percent in each; 405 of 636 in all), and the land reviewer
+flagged the empty record on nearly every land it read. `start` writes the template and `land` marks it complete;
+nothing between them filled it or looked at it.
+
+Now the close that marks the handoff complete first fills what the kit knows, only where the field is blank, never
+over an agent's words: `Changed paths` from the branch's diff against `origin/<base>` (the session's own task record
+and handoff left out, at most 40 named, marked `(filled by session land)`), and `Objective` from the task record
+when `start --objective` set it. Then it names every field still blank among Objective, Changed paths, Checks and
+results, Decisions made, Unresolved risks or decisions, and Safest next action, in one `HANDOFF:` line. Write
+`none` where there is nothing to say: a `none` is an answer, a blank is not. Fill the named fields, commit, and land
+again before `session finish`; the second land carries only the new commit.
+
+It is advisory. `SESSION_HANDOFF_ENFORCE=1`, or `"handoff": {"enforce": true}` in `.agents/repository-policy.json`,
+makes a blank field refuse the land before anything is written, so the worktree stays as the agent left it. A
+robot session is filled, never warned or refused. The Witness event counts `handoff_filled` and `handoff_blank`.
+It is fail-open: an error leaves the handoff as it was, prints one note, and the land goes on.
+
 ### Three ways work could be lost in silence, closed (kit 35)
 
 On 2026-11-10 a check of the kit's implicit states

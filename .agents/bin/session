@@ -111,6 +111,14 @@ def run(args, cwd, check=True, env=None):
     return r
 
 
+def print_path_class_lines(stderr):
+    """Kit 46: a push the secret check let through by a repository's path class says so in the land's own
+    output, one line per acceptance and a count, so an unattended run's log shows every one."""
+    for line in (stderr or "").splitlines():
+        if line.startswith("secret-push-check:") and "accepted by path class" in line:
+            print(line.strip())
+
+
 def git(cwd, *a, check=True, env=None):
     return run(["git", *a], cwd, check, env).stdout.strip()
 
@@ -2334,15 +2342,16 @@ This file was written by `session land` when it created the folder; the reposito
 """
 
 
-def handoff_fields(text):
-    """{field: [lines]} for STUB_FIELDS: the value on the field's own `- Field: ...` line, then every following
-    line until the next top-level `- Field:` line, a heading or an HTML marker (the KF-11 review block). Indented
-    sub-bullets and plain continuation lines are both kept; blank lines inside are kept, outer ones dropped."""
+def handoff_fields(text, names=STUB_FIELDS):
+    """{field: [lines]} for the named fields (STUB_FIELDS unless told): the value on the field's own `- Field: ...`
+    line, then every following line until the next top-level `- Field:` line, a heading or an HTML marker (the KF-11
+    review block). Indented sub-bullets and plain continuation lines are both kept; blank lines inside are kept,
+    outer ones dropped."""
     out, cur = {}, None
     for line in text.splitlines():
         m = FIELD_LINE.match(line)
         if m and not line.startswith("  "):
-            cur = m.group(1).strip() if m.group(1).strip() in STUB_FIELDS else None
+            cur = m.group(1).strip() if m.group(1).strip() in names else None
             if cur:
                 out[cur] = [m.group(2).rstrip()] if m.group(2) and m.group(2).strip() else []
             continue
@@ -2485,6 +2494,85 @@ def signal_stub_check(top, primary, pin, task, branch, base):
               f"(reported to Witness)")
 
 
+# The handoff at land (kit 47). On 2026-12-14 a count of the handoffs four repos carry found most of them landed
+# with `Changed paths` blank (between 57 and 74 percent in each; 405 of 636 in all), and the land reviewer flagged the empty record on nearly every land it read. `start` writes the
+# template and `land` marks it complete; nothing between them filled it or looked at it. Now the close that marks
+# it complete first fills what the kit itself knows, only where the field is blank (never over an agent's words):
+# Changed paths from this branch's diff against origin/<base> (the session's own task record and handoff left out),
+# and Objective from the task record when `start --objective` set it there. Then it names the fields an agent
+# still left blank, so the record is finished while the session still remembers it. A field that says `none`
+# counts as answered. Advisory by default; SESSION_HANDOFF_ENFORCE=1, or "handoff": {"enforce": true} in
+# .agents/repository-policy.json, refuses the land before anything is written. A robot session is filled, never
+# warned or refused. Fail-open: an error here leaves the handoff as it was and the land goes on.
+HANDOFF_ASK = ("Objective", "Changed paths", "Checks and results", "Decisions made",
+               "Unresolved risks or decisions", "Safest next action")
+HANDOFF_LIST_MAX = 40
+HANDOFF_FILLED_MARK = " (filled by session land)"
+
+
+def _handoff_blank(fields, name):
+    """True when the field is absent from the handoff's text or has no words at all (a `none` is an answer)."""
+    return not any(l.strip() for l in fields.get(name, []))
+
+
+def _handoff_set(text, name, value):
+    """The field's own `- Name:` line with the value written after the colon; nothing else in the text changes."""
+    pat = re.compile(r"^- " + re.escape(name) + r":[ \t]*$", re.M)
+    return pat.sub(lambda m: f"- {name}: {value}", text, count=1)
+
+
+def handoff_enforced(top):
+    pol = policy(top)
+    return (os.environ.get("SESSION_HANDOFF_ENFORCE", "").strip() == "1"
+            or (isinstance(pol.get("handoff"), dict) and pol["handoff"].get("enforce") is True))
+
+
+def handoff_close(top, base, task, t, text):
+    """Kit 47. Returns (the handoff's new text, the fields the kit filled, the fields still blank after that)."""
+    fields = handoff_fields(text, HANDOFF_ASK)
+    own = {str(t.relative_to(top)), task.get("handoff", "")}
+    filled = []
+    if "Changed paths" in fields and _handoff_blank(fields, "Changed paths"):
+        changed = [p for p in name_list(top, "--no-renames", f"origin/{base}...HEAD") if p not in own]
+        if changed:
+            shown = ", ".join(f"`{p}`" for p in changed[:HANDOFF_LIST_MAX])
+            more = f", and {len(changed) - HANDOFF_LIST_MAX} more" if len(changed) > HANDOFF_LIST_MAX else ""
+            text = _handoff_set(text, "Changed paths", shown + more + HANDOFF_FILLED_MARK)
+            filled.append("Changed paths")
+    objective = " ".join(str(task.get("objective") or "").split())
+    if objective and "Objective" in fields and _handoff_blank(fields, "Objective"):
+        text = _handoff_set(text, "Objective", objective)
+        filled.append("Objective")
+    fields = handoff_fields(text, HANDOFF_ASK)
+    return text, filled, [n for n in HANDOFF_ASK if n in fields and _handoff_blank(fields, n)]
+
+
+def handoff_at_land(top, base, task, t, h):
+    """Kit 47, around handoff_close: refuses under enforcement before anything is written, else returns the text to
+    write (None when nothing changes) and prints the advisory. Fail-open on any error but the refusal."""
+    try:
+        old = h.read_text()
+        robot = robot_task(task, task.get("branch", ""), policy(top))
+        text, filled, blank = handoff_close(top, base, task, t, old)
+        EVENT["attrs"].update(handoff_blank=len(blank), handoff_filled=len(filled))
+    except Exception as e:  # noqa: BLE001 - the record is advisory; a land is never stopped by the code that reads it
+        EVENT["attrs"].update(handoff_blank="error", handoff_error=type(e).__name__)
+        print(f"note: the handoff could not be checked ({type(e).__name__}); the land goes on")
+        return None
+    rel = h.relative_to(top)
+    if blank and not robot:
+        names = ", ".join(blank)
+        if handoff_enforced(top):
+            EVENT["attrs"]["reason"] = "handoff_blank"
+            sys.exit(f"session: refused: the handoff {rel} leaves {names} blank (SESSION_HANDOFF_ENFORCE=1, or "
+                     "handoff.enforce in .agents/repository-policy.json). Nothing was changed or pushed. Fill them, "
+                     "writing none where there is nothing to say, commit, and land again")
+        print(f"HANDOFF: {rel} leaves {names} blank. A later session reads this record cold: fill them (write none "
+              "where there is nothing to say), commit, and land again before `session finish`. "
+              "SESSION_HANDOFF_ENFORCE=1 makes this a refusal.")
+    return text if text != old else None
+
+
 def land_gates(a, top, primary, pin, task_rec, branch, base, verdict, retry=False):
     """Every check a land runs on the tree it would push: the signal stub, KF-11, the repository audit, the
     repository's own pre-land commands and the portability check. Returns kf11_check's (agent, content, pr reason).
@@ -2584,6 +2672,10 @@ def cmd_land(a):
         task = json.loads(t.read_text())
         decided = (getattr(a, "owners_decided", None) or "").strip()
         if task.get("status") != "complete" or (decided and (task.get("conflict_decision") or {}).get("text") != decided):
+            h = top / task.get("handoff", "")
+            # kit 47: fill what the kit knows and name what is still blank; under enforcement this refuses here,
+            # before the record or the handoff is written, so the worktree stays as the agent left it
+            handoff_text = handoff_at_land(top, base, task, t, h) if task.get("handoff") and h.is_file() else None
             task["status"] = "complete"
             task["landed"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
             if decided:  # kit 40: the owners' decision after a refused land, on the record that lands
@@ -2592,9 +2684,9 @@ def cmd_land(a):
                 if isinstance(task.get("land_refused"), dict):
                     task["land_refused"]["decision"] = "decided: see conflict_decision"
             t.write_text(json.dumps(task, indent=2) + "\n")
-            h = top / task.get("handoff", "")
-            if h.is_file():
-                h.write_text(re.sub(r"^- Status: .*$", "- Status: complete", h.read_text(), count=1, flags=re.M))
+            if task.get("handoff") and h.is_file():
+                h.write_text(re.sub(r"^- Status: .*$", "- Status: complete", handoff_text or h.read_text(), count=1,
+                                    flags=re.M))
                 git(top, "add", str(h.relative_to(top)))
             git(top, "add", str(t.relative_to(top)))
             # Fold the close into the session's own last commit when that commit has not left the
@@ -2644,6 +2736,7 @@ def cmd_land(a):
             p = run(["git", "push", "-q", "origin", f"{squash}:refs/heads/{base}"], top, check=False)
             if p.returncode == 0:
                 EVENT["attrs"]["route"] = "local"
+                print_path_class_lines(p.stderr)
                 print(f"landed locally as {squash[:8]} on origin/{base} (no PR, no CI run)")
                 kf11_record(primary, kf_agent, branch, kf_content)
                 drop_wip(top, branch)  # landed: the backup ref has done its job (kit 29)
@@ -2678,7 +2771,8 @@ def cmd_land(a):
     # makes --force-with-lease refuse the push
     run(["git", "fetch", "-q", "--prune", "origin"], top, check=False)
     head = git(top, "rev-parse", "HEAD")
-    git(top, "push", "-q", "--force-with-lease", "-u", "origin", branch)
+    branch_push = run(["git", "push", "-q", "--force-with-lease", "-u", "origin", branch], top)
+    print_path_class_lines(branch_push.stderr)
     # an open PR only: `gh pr view <branch>` also returns the branch's merged PR from an earlier land
     pr = run(["gh", "pr", "list", *gh_repo(top), "--head", branch, "--base", base, "--state", "open",
               "--json", "url", "-q", ".[0].url // empty"], top, check=False)
