@@ -321,6 +321,45 @@ python3 .agents/bin/session start <task> --batch <batch id> --own <path>
   measuring failed, which lets the start go on to the floor); a queued lane is reported as
   `blocked` with reason `batch_line`. The batch name is not in the event.
 
+### A worktree can share the primary checkout's disk blocks (kit 48)
+
+A session worktree is a full checkout. In a repository whose tree is large and mostly unchanged
+from one session to the next, every worktree pays for all of it again: on 15 December 2026 two
+or three worktrees of one repository at once (7.5 GB each, 7.2 GB of it a corpus the sessions
+read but rarely change) took the main machine's disk to 0 GB free, and the containers running
+on it broke.
+
+A repository opts in with one key in `.agents/repository-policy.json`:
+
+```json
+{"worktree_clone": true}
+```
+
+Then `start` and `resume` fill each new worktree from the primary checkout:
+
+- Every regular file whose blob and mode at the base are the ones the primary's index holds is
+  cloned (`clonefile`, on APFS): the clone shares the primary file's disk blocks until either
+  copy is written, so it costs about 1 KiB of metadata, not its size. Writing to the clone never
+  changes the primary's copy.
+- Git then proves every clone: the worktree's index is built from HEAD and `git update-index
+  --refresh` hashes each clone against it. A primary file that was edited, or is mid-write, fails
+  that proof. Then the `git reset --hard` that `git worktree add` itself runs writes every file
+  that was not proven, and the post-checkout hook runs as it would after `git worktree add`.
+- The result is a whole checkout. Nothing is left out, so every tool, test and robot reads and
+  writes it as before, and `land` sees every change. `start` prints one line: how many of the
+  checked-out files are clones and how many git wrote.
+- The free-disk guard (kit 21) and the batch line (kit 41) count only what git will write plus
+  the clones' metadata, and the Witness event of the start says so (`estimate_by_clone`), with
+  `clone_files`, `clone_planned`, `checkout_files` and `fill_s`.
+- A volume that cannot clone (another volume than the primary's, a filesystem that is not APFS)
+  gets a plain checkout with one note; so does a run in which cloning fails part way.
+  `SESSION_WORKTREE_CLONE=0` turns it off for one command. Without the key nothing changes.
+
+The cost is time: git hashes every cloned file once, so a start takes longer than a plain
+checkout (measured on that repository: 78 s against 37 s, for 104 MB of disk against 8.2 GB). `finish`
+removes the worktree as before; removing a clone frees only its own metadata and whatever the
+session wrote.
+
 ### Content changes over 25 files land as a reviewed diff (KF-11, kits 23 and 34)
 
 On 2 October 2026 agents rewrote about 1,450 private files in place across many repos and landed
@@ -537,6 +576,25 @@ It is advisory. `SESSION_HANDOFF_ENFORCE=1`, or `"handoff": {"enforce": true}` i
 makes a blank field refuse the land before anything is written, so the worktree stays as the agent left it. A
 robot session is filled, never warned or refused. The Witness event counts `handoff_filled` and `handoff_blank`.
 It is fail-open: an error leaves the handoff as it was, prints one note, and the land goes on.
+
+### A land whose handoff records a decision and adds no signal asks for one (kit 49)
+
+Kit 39 turned the land-time stub off by default (with the nightly sweep that had made 175 signals into tasks), and on 2026-12-15 four
+repositories had landed 73 work commits with their decisions only in handoffs. Now, when "Decisions made" or
+"Unresolved risks or decisions" says more than none and the change adds or changes no `.intent/signals/*.md`, `land`
+prints one `SIGNAL:` line with a starting frame and writes nothing. Answer it one of three ways, then commit and land
+again before `session finish`:
+
+- write the signal (one file per decision or open risk, in `.intent/signals/`, plain words; an open one carries a lane);
+- add `- Signal: none, <why>` to the handoff (a bare `none` is not an answer; the reason is);
+- name a `SIG-` id in the filled fields whose file already exists in `.intent/signals/`.
+
+A robot session is never asked. `SESSION_HANDOFF_ENFORCE=1` or `"handoff": {"enforce": true}` in
+`.agents/repository-policy.json` refuses the land before anything is written. A repository can also set
+`"signal_stub": "unanswered"`: when the line goes unanswered, `land` quotes the handoff into
+`.intent/signals/SIG-<repo>-<task>-<date>.md` with status `observed`, which the nightly sweep never turns into a
+task. Without the key nothing is written. The Witness event carries `signal_advice` (`unanswered`, `has_signal`,
+`answered_reason`, `answered_named`, `empty`, `robot`, `error`). It is fail-open.
 
 ### Three ways work could be lost in silence, closed (kit 35)
 

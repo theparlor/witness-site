@@ -1315,42 +1315,127 @@ def mark_task_retired(wt, branch, reason, when):
     return None
 
 
+def index_file(wt):
+    """The worktree's own index file as git resolves it (GIT_INDEX_FILE in this process's environment included)."""
+    rc, out, _ = git(wt, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    return Path(out) if rc == 0 and out else None
+
+
+def hidden_by_flags(wt, env):
+    """(assume_unchanged, skip_worktree): paths, as bytes, in the index `env` names whose flag would keep
+    `git add -A` from reading the file. assume-unchanged hides any edit; skip-worktree hides one only while the file
+    is on disk (one that is not is outside a sparse checkout, not a deletion, and keeps its flag). Unmerged entries
+    are left as they are."""
+    rc, out = git_bytes(wt, "ls-files", "-v", "-z", env=env)
+    if rc:
+        raise RuntimeError("git ls-files -v failed on the snapshot's index")
+    assume, skip, top = {}, {}, os.fsencode(str(wt))
+    for item in out.split(b"\0"):
+        tag, path = item[:1], item[2:]
+        if not path or tag in (b"M", b"m"):
+            continue
+        if tag.islower():
+            assume[path] = None
+        if tag in (b"S", b"s") and os.path.lexists(os.path.join(top, path)):
+            skip[path] = None
+    return list(assume), list(skip)
+
+
+def set_flag(wt, env, flag, paths):
+    """`git update-index <flag>` on `paths` in the index `env` names; raises RuntimeError."""
+    if paths and git_bytes(wt, "update-index", flag, "-z", "--stdin", data=b"\0".join(paths) + b"\0", env=env)[0]:
+        raise RuntimeError(f"git update-index {flag} failed on the snapshot's index")
+
+
+def adopt_index(wt, env, idx, real, assume, skip):
+    """Make the snapshot's index `idx` the worktree's own index `real`, the flags it cleared set back first, by git's
+    own protocol: take `<index>.lock`, put the new file there, rename it over the index. Its entries carry the file
+    details `add -A` read, so git hashes nothing again. A flag goes back only on a path the index still holds (`add -A`
+    drops a deleted file's entry, and update-index refuses a path it does not hold). False, the index untouched, when
+    another git process holds the lock or any step fails."""
+    try:
+        if assume or skip:
+            rc, out = git_bytes(wt, "ls-files", "-z", env=env)
+            if rc:
+                return False
+            held = set(out.split(b"\0"))
+            set_flag(wt, env, "--assume-unchanged", [p for p in assume if p in held])
+            set_flag(wt, env, "--skip-worktree", [p for p in skip if p in held])
+        lock = real.with_name(real.name + ".lock")
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
+    except (RuntimeError, OSError):
+        return False
+    try:
+        os.replace(idx, lock)
+        os.replace(lock, real)
+        return True
+    except OSError:
+        try:
+            os.unlink(lock)
+        except OSError:
+            pass
+        return False
+
+
 def snapshot(wt, message):
     """Fold everything uncommitted (git add -A, ignored files excepted) into one commit on the worktree's HEAD.
     Built with a temporary index and commit-tree, then HEAD moved by compare-and-swap and the real index set to the
     new tree (the working files already match it), so a failure at any step leaves the worktree as it was.
-    Returns the new commit, or None when nothing was uncommitted."""
+    Returns the new commit, or None when nothing was uncommitted.
+
+    The temporary index is a copy of the worktree's own, so `add -A` hashes only the files that changed. Until
+    2026-12-16 it was read from HEAD, which carries no file details, so `add -A` hashed every tracked file again (in a
+    repository of 156,742 files, 7.24 GB, past GIT_TIMEOUT at load 57 to 71, so retire failed every time), and
+    rebuilding the real index from the snapshot hashed them all a second time; now the snapshot's index becomes the
+    real one. The copy
+    also keeps a file force-added past .gitignore and not yet committed (HEAD's index dropped it, and the worktree's
+    removal then deleted it) and does not record a file outside a sparse checkout as deleted. A file flagged
+    assume-unchanged, or skip-worktree while on disk, is read all the same and its flag set back afterwards. A
+    worktree with no index of its own starts from HEAD as before."""
     gd = gitdir_of(wt)
     if gd is None:
         raise RuntimeError("cannot find the worktree's git dir")
     _, head, _ = git(wt, "rev-parse", "HEAD")
-    idx = str(gd / f"retire-index-{os.getpid()}")
-    env = dict(os.environ, GIT_INDEX_FILE=idx)
+    real = index_file(wt)
+    idx = (real.parent if real else gd) / f"retire-index-{os.getpid()}"
+    env = dict(os.environ, GIT_INDEX_FILE=str(idx))
+    assume, skip, seeded = [], [], False
     try:
-        for args in (("read-tree", "HEAD"), ("add", "-A")):
+        if real is not None and real.is_file():
+            try:
+                shutil.copyfile(real, idx)
+                seeded = True
+            except OSError:
+                pass
+        if seeded:
+            assume, skip = hidden_by_flags(wt, env)
+            set_flag(wt, env, "--no-assume-unchanged", assume)
+            set_flag(wt, env, "--no-skip-worktree", skip)
+        for args in (("add", "-A"),) if seeded else (("read-tree", "HEAD"), ("add", "-A")):
             rc, _, err = git(wt, *args, env=env)
             if rc:
                 raise RuntimeError(f"git {' '.join(args)} failed: {err[:200]}")
         rc, tree, err = git(wt, "write-tree", env=env)
         if rc:
             raise RuntimeError(f"write-tree failed: {err[:200]}")
+        _, head_tree, _ = git(wt, "rev-parse", "HEAD^{tree}")
+        if tree == head_tree:
+            return None
+        rc, sha, err = git(wt, "commit-tree", tree, "-p", head, "-m", message)
+        if rc:
+            raise RuntimeError(f"commit-tree failed: {err[:200]}")
+        rc, _, err = git(wt, "update-ref", "-m", "retire: snapshot of uncommitted work", "HEAD", sha, head)
+        if rc:
+            raise RuntimeError(f"update-ref failed: {err[:200]}")
+        if not (seeded and adopt_index(wt, env, idx, real, assume, skip)):
+            for args in (("read-tree", sha), ("update-index", "-q", "--refresh")):
+                git(wt, *args)
+        return sha
     finally:
         try:
             os.unlink(idx)
         except OSError:
             pass
-    _, head_tree, _ = git(wt, "rev-parse", "HEAD^{tree}")
-    if tree == head_tree:
-        return None
-    rc, sha, err = git(wt, "commit-tree", tree, "-p", head, "-m", message)
-    if rc:
-        raise RuntimeError(f"commit-tree failed: {err[:200]}")
-    rc, _, err = git(wt, "update-ref", "-m", "retire: snapshot of uncommitted work", "HEAD", sha, head)
-    if rc:
-        raise RuntimeError(f"update-ref failed: {err[:200]}")
-    for args in (("read-tree", sha), ("update-index", "-q", "--refresh")):
-        git(wt, *args)
-    return sha
 
 
 def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="kit", how=None, idle_h=None,

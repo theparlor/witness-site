@@ -75,8 +75,14 @@ each blob rounded up to a 4 KiB block; otherwise it is refused with exit 75, not
 start it once a running lane has landed and `finish` freed its checkout. SESSION_ALLOW_LOW_DISK never admits one. The
 room between the batch line and the floor is kept for the worktrees that land work. `capacity --lanes N` says how many
 of N lanes fit now (exit 0 when all do, 75 when some must queue; read-only).
+Kit 48: a repository that sets "worktree_clone": true in .agents/repository-policy.json has `start` and `resume` fill
+each new worktree with clones of the primary checkout's unchanged files (clonefile(2) on APFS: the clone shares the
+original's disk blocks until either copy is written), then git proves every clone against the index and checks out the
+rest, as `git worktree add` would. To every tool it is a whole checkout; it costs the disk what git had to write plus
+about 1 KiB a file. The free-disk guard and the batch line count that cost. A volume that cannot clone, or any failure
+while cloning, only means git writes more; SESSION_WORKTREE_CLONE=0 turns it off for one command. Default off.
 """
-import argparse, contextlib, datetime as dt, filecmp, fnmatch, importlib.util, io, json, os, re, shutil, signal, subprocess, sys, time
+import argparse, concurrent.futures, contextlib, datetime as dt, filecmp, fnmatch, importlib.util, io, json, os, re, shutil, signal, stat, subprocess, sys, time
 from pathlib import Path
 
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
@@ -1046,6 +1052,226 @@ def checkout_estimate(repo, ref, block=1):
     return total
 
 
+# Worktrees filled by clones (kit 48). Every session worktree is a full checkout. In one repository that is 156,729
+# files and 7.5 GB, 7.2 GB of it a corpus folder, and its nightly, queue and intake sessions run two or three at once.
+# They need that corpus on disk: a nightly job reads and writes it with no --own, two sweeps own it whole, and a robot
+# land copies hundreds of its pages in while naming at most 40 with --own. So leaving the corpus out of a worktree
+# (sparse checkout) would save nothing for them and break the rest: `git add` refuses a path outside the sparse cone.
+# On 2026-12-15 those worktrees took the main machine's disk to 0 GB free and broke its container layers. A clone of
+# an unchanged file costs no data at all: APFS shares its blocks with the primary's copy until either is written. With
+# "worktree_clone": true in .agents/repository-policy.json, `start` and `resume` cut the worktree without a checkout,
+# clone into it every regular file whose blob and mode at the base are the ones the primary's index holds, build the
+# index from HEAD and let `git update-index --refresh` hash each clone against it (a clone of a primary file that was
+# being edited, or has drifted, fails that proof), then run the `git reset --hard` that `git worktree add` runs, which
+# writes only what was not proven. Measured on that repository at load 13 (2026-12-15): 156,729 of 156,729 files
+# cloned; 104 MB of disk against 8.19 GB for a plain checkout (APFS private size of the files: 0 against 8.09 GB);
+# 78 s against 37 s, most of it git hashing 7.4 GB once. A volume that cannot clone (or another volume than the
+# primary's) or any error while cloning only means git writes more. SESSION_WORKTREE_CLONE=0 turns it off for one
+# command.
+CLONE_KEY = "worktree_clone"
+CLONE_ENV = "SESSION_WORKTREE_CLONE"
+CLONE_META = 1024  # bytes of disk one clone takes (APFS metadata); measured 104 MB for 156,729 files, about 700 each
+CLONE_THREADS = 8  # clonefile calls run in parallel threads; ctypes lets go of the GIL for each call
+CLONE_NOFOLLOW = 0x0001
+CLONE_MODES = (b"100644", b"100755")  # regular files; a symlink or a submodule is always git's to write
+CLONE_PROBE = "session-clone-probe-"  # + pid: the probe clone in the git common dir, removed at once
+CLONE_PROBE_STALE_S = 3600  # a probe file older than this was left by a run killed mid-probe
+_CLONE = {}  # what clonefile_call and clone_probe found, read once per run
+
+
+def clone_wanted(primary):
+    """Kit 48: does this repository fill new worktrees by clones? Only when its policy says "worktree_clone": true,
+    and never when SESSION_WORKTREE_CLONE=0 for this command."""
+    if os.environ.get(CLONE_ENV, "").strip() == "0":
+        return False
+    return policy(primary).get(CLONE_KEY) is True
+
+
+def clonefile_call():
+    """libc's clonefile(2) as a callable (src, dst, flags) -> 0 on success, or None where the system has none (it is
+    macOS's, 10.12 and later)."""
+    if "call" not in _CLONE:
+        f = None
+        if sys.platform == "darwin":
+            try:
+                import ctypes, ctypes.util
+                libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib", use_errno=True)
+                f = libc.clonefile
+                f.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+                f.restype = ctypes.c_int
+            except (OSError, AttributeError):
+                f = None
+        _CLONE["call"] = f
+    return _CLONE["call"]
+
+
+def sweep_clone_probes(common):
+    """Remove probe files (CLONE_PROBE + pid) in the git common dir that a run killed between its probe clone and its
+    unlink left behind. Judged by ctime, which the clone sets to its own moment (its mtime is HEAD's, often old), so
+    another run's probe of this moment is never taken from under it. Best effort: a file that cannot go stays."""
+    now = time.time()
+    with contextlib.suppress(OSError):
+        for name in os.listdir(common):
+            if name.startswith(CLONE_PROBE):
+                with contextlib.suppress(OSError):
+                    p = Path(common) / name
+                    if now - p.lstat().st_ctime > CLONE_PROBE_STALE_S:
+                        p.unlink()
+
+
+def clone_probe(primary, where):
+    """True when a file of `primary` can be cloned to `where`: one volume, and a probe clone of the repository's own
+    HEAD file inside its git dir succeeds (and is removed at once). Any doubt is False: git then writes everything."""
+    key = ("probe", str(primary), str(where))
+    if key not in _CLONE:
+        ok = False
+        f = clonefile_call()
+        if f is not None:
+            try:
+                common = Path(git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir", env=READ_ONLY))
+                if os.stat(where).st_dev == os.stat(primary).st_dev == os.stat(common).st_dev:
+                    dst = common / f"{CLONE_PROBE}{os.getpid()}"
+                    with contextlib.suppress(OSError):  # no live process but this one has this pid: a file under
+                        dst.unlink()  # it was left by a killed run whose pid this one reuses, and would fail the clone
+                    if f(os.fsencode(common / "HEAD"), os.fsencode(dst), CLONE_NOFOLLOW) == 0:
+                        ok = True
+                        with contextlib.suppress(OSError):
+                            dst.unlink()
+                    sweep_clone_probes(common)
+            except (OSError, SystemExit):
+                ok = False
+        _CLONE[key] = ok
+    return _CLONE[key]
+
+
+def clone_plan(primary, ref, block=1):
+    """({path: size} of the regular files a clone can fill at `ref`, bytes git writes for every other blob). A file is
+    clonable when its mode and blob at `ref` are the ones the primary's index holds at stage 0: the primary's file is
+    then that blob unless it was edited, and the index refresh after the clone finds that out. Paths are bytes."""
+    env = {**os.environ, **READ_ONLY}
+    t = subprocess.run(["git", "ls-tree", "-r", "-l", "-z", ref], cwd=primary, capture_output=True, env=env)
+    i = subprocess.run(["git", "ls-files", "-s", "-z"], cwd=primary, capture_output=True, env=env)
+    if t.returncode or i.returncode:
+        raise RuntimeError(f"git ls-tree exited {t.returncode}, git ls-files exited {i.returncode}")
+    held = {}
+    for entry in i.stdout.split(b"\0"):
+        meta, _, path = entry.partition(b"\t")
+        m = meta.split()
+        if len(m) == 3 and m[2] == b"0":
+            held[path] = (m[0], m[1])
+    share, written = {}, 0
+    for entry in t.stdout.split(b"\0"):
+        meta, _, path = entry.partition(b"\t")
+        m = meta.split()
+        if len(m) != 4 or m[1] != b"blob" or m[3] == b"-":
+            continue
+        size = int(m[3])
+        if m[0] in CLONE_MODES and held.get(path) == (m[0], m[2]):
+            share[path] = size
+        else:
+            written += -(-size // block) * block
+    return share, written
+
+
+def checkout_cost(primary, ref, where, block=1):
+    """Bytes a new worktree of `ref` at `where` takes from the disk: checkout_estimate, or for a repository that fills
+    worktrees by clones on a volume that clones (kit 48) what git still writes plus CLONE_META for each clone.
+    Returns (bytes, cloned): cloned says which of the two it is."""
+    if clone_wanted(primary) and clone_probe(primary, where):
+        try:
+            share, written = clone_plan(primary, ref, block)
+            return written + CLONE_META * len(share), True
+        except (RuntimeError, OSError):
+            pass  # judged as a whole checkout: fill_by_clone will meet the same failure and git will write it all
+    return checkout_estimate(primary, ref, block), False
+
+
+def fill_by_clone(primary, wt, ref):
+    """Clone into the new worktree `wt`, cut with --no-checkout at `ref`, every file clone_plan finds the primary
+    holds unchanged; then build wt's index from HEAD and let git hash each clone against it, so only a proven clone
+    counts as checked out. Returns (proven, planned): the clones git found equal to their blob, and the files planned.
+    The reset that follows (cut_worktree) writes everything else, a clone git did not prove included."""
+    f = clonefile_call()
+    share, _ = clone_plan(primary, ref)
+    src_top, dst_top = os.fsencode(primary), os.fsencode(wt)
+    for d in sorted({os.path.dirname(p) for p in share} - {b""}):
+        os.makedirs(os.path.join(dst_top, d), exist_ok=True)
+
+    def one(p):
+        src = os.path.join(src_top, p)
+        try:
+            if not stat.S_ISREG(os.lstat(src).st_mode):
+                return False
+        except OSError:
+            return False
+        return f(src, os.path.join(dst_top, p), CLONE_NOFOLLOW) == 0
+
+    with concurrent.futures.ThreadPoolExecutor(CLONE_THREADS) as pool:
+        cloned = sum(pool.map(one, list(share)))
+    git(wt, "read-tree", "HEAD")
+    run(["git", "update-index", "-q", "--refresh"], wt, check=False)  # exit 1 while anything is missing: the reset writes it
+    unproven = count_z(wt, "diff-files", "--name-only", "-z")  # after the refresh: missing, or not the blob
+    return min(cloned, count_z(wt, "ls-files", "-z") - unproven), len(share)
+
+
+def count_z(cwd, *a):
+    """How many NUL-ended names `git <a>` prints, read as bytes so no file name can fail to decode."""
+    r = subprocess.run(["git", *a], cwd=cwd, capture_output=True)
+    if r.returncode:
+        raise RuntimeError(f"git {a[0]} exited {r.returncode}")
+    return r.stdout.count(b"\0")
+
+
+def cut_worktree(primary, branch, wt, ref):
+    """`git worktree add -q -b <branch> <wt> <ref>`. For a repository that fills worktrees by clones (kit 48), the same
+    worktree, cut with --no-checkout, filled by fill_by_clone, then checked out by the `git reset --hard` that
+    `git worktree add` itself runs, which leaves every proven clone in place and writes the rest, and the
+    post-checkout hook it runs. A failure while cloning, a git call that fails included, is one note and git writes
+    more; a failed checkout removes the half-made worktree and its branch (nothing is on it yet) and stops the start,
+    as a failed add would. A post-checkout hook that fails stops the start and leaves the worktree, as it does after
+    `git worktree add`, which returns the hook's status."""
+    if not clone_wanted(primary):
+        git(primary, "worktree", "add", "-q", "-b", branch, str(wt), ref)
+        return
+    started = time.monotonic()
+    git(primary, "worktree", "add", "-q", "--no-checkout", "-b", branch, str(wt), ref)
+    proven = planned = 0
+    cloning = False
+    try:
+        if clone_probe(primary, wt.parent):
+            cloning = True
+            proven, planned = fill_by_clone(primary, wt, ref)
+        else:
+            print("session: note: this volume cannot clone the primary checkout's files here; git checks the whole "
+                  "worktree out", file=sys.stderr)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - a clone is only a head start; the checkout below is the
+        # real one. SystemExit too: git() and run() stop with sys.exit when a git call fails (a read-tree on a locked
+        # index, a full disk), and the worktree and branch the --no-checkout add made must still be checked out or
+        # removed below, never left half-made (found by the land review of kit 48's first rollout, 2026-12-15).
+        print(f"session: note: filling the worktree by clones stopped ({type(e).__name__}: {e}); git checks out the "
+              "rest", file=sys.stderr)
+    r = run(["git", "reset", "-q", "--hard", "--no-recurse-submodules"], wt, check=False)
+    if r.returncode:
+        run(["git", "worktree", "remove", "--force", str(wt)], primary, check=False)
+        run(["git", "branch", "-D", branch], primary, check=False)
+        EVENT["attrs"]["reason"] = "checkout_failed"
+        sys.exit(f"session: checking out the new worktree failed, so it was removed with its branch; nothing was "
+                 f"created:\n{(r.stderr or r.stdout).strip()}")
+    head = git(wt, "rev-parse", "HEAD")
+    h = run(["git", "hook", "run", "--ignore-missing", "post-checkout", "--", "0" * len(head), head, "1"], wt, check=False)
+    if h.returncode and "is not a git command" not in (h.stderr or ""):
+        sys.exit(f"session: the post-checkout hook failed in {wt}:\n{(h.stderr or h.stdout).strip()}")
+    try:
+        files = count_z(wt, "ls-files", "-z")
+    except RuntimeError:
+        files = proven
+    EVENT["attrs"].update(clone_files=proven, clone_planned=planned, checkout_files=files,
+                          fill_s=round(time.monotonic() - started, 1))
+    if cloning:
+        print(f"filled by clones: {proven} of the {files} checked-out files are clones of the primary checkout's own, "
+              f"proven by git against the index, and share its disk blocks; git wrote the other {files - proven}")
+
+
 def linked_worktrees(primary):
     """How many linked worktrees the repository has (every entry of `git worktree list` but the primary)."""
     out = git(primary, "worktree", "list", "--porcelain", env=READ_ONLY)
@@ -1058,18 +1284,23 @@ def disk_guard(primary, where, ref, adopt):
     adopt (`--here`): nothing new is checked out, so it only ever warns. The Witness event gets the numbers
     (free_gb, estimate_gb) and the result (disk_guard: guard_ok, guard_warn, guard_refused, guard_overridden,
     or guard_skipped when the measurement failed), never a path. The key is disk_guard, not outcome: the
-    event's own outcome field is witness_report's, and a second one would make the emit call raise."""
+    event's own outcome field is witness_report's, and a second one would make the emit call raise.
+    Kit 48: for a repository that fills worktrees by clones the estimate is checkout_cost's, what git still writes
+    plus each clone's metadata, and the event says so (estimate_by_clone)."""
+    by_clone = False
     try:
         floor = _env_gb("SESSION_MIN_FREE_GB", MIN_FREE_GB)
         soft = _env_gb("SESSION_WARN_FREE_GB", WARN_FREE_GB)
         free = shutil.disk_usage(where).free
-        estimate = 0 if adopt else checkout_estimate(primary, ref)
+        estimate, by_clone = (0, False) if adopt else checkout_cost(primary, ref, where)
     except Exception as e:  # fail-open: the guard never stops a start it could not measure
         EVENT["attrs"]["disk_guard"] = "guard_skipped"
         print(f"session: note: free-disk check skipped ({type(e).__name__}: {e}); starting without it", file=sys.stderr)
         return
     after = (free - estimate) / GB
     EVENT["attrs"].update(free_gb=round(free / GB, 2), estimate_gb=round(estimate / GB, 2))
+    if by_clone:
+        EVENT["attrs"]["estimate_by_clone"] = True
     if after >= soft and (adopt or after >= floor):
         EVENT["attrs"]["disk_guard"] = "guard_ok"
         return
@@ -1079,7 +1310,8 @@ def disk_guard(primary, where, ref, adopt):
         n = "an unknown number of"
     numbers = (f"{free / GB:.1f} GB free on this disk (adopting this worktree checks out nothing new)" if adopt else
                f"{free / GB:.1f} GB free on the disk that would hold it, the checkout needs about "
-               f"{estimate / GB:.2f} GB, leaving {after:.1f} GB")
+               f"{estimate / GB:.2f} GB" + (" (its unchanged files are clones of the primary's, kit 48)" if by_clone
+                                            else "") + f", leaving {after:.1f} GB")
     remedy = (f"This repository has {n} linked worktree(s). See them with `python3 .agents/bin/session status`, "
               f"and run `python3 .agents/bin/session finish` in each one that has landed. The hourly worktree "
               f"reaper (com.brien.worktree-reaper) retires landed, idle worktrees on its own.")
@@ -1115,8 +1347,9 @@ def batch_line():
 
 
 def lane_room(primary, ref):
-    """(free bytes on the disk that holds this repository's sibling worktrees, bytes one more lane of `ref` takes)."""
-    return shutil.disk_usage(primary.parent).free, checkout_estimate(primary, ref, block=BLOCK)
+    """(free bytes on the disk that holds this repository's sibling worktrees, bytes one more lane of `ref` takes;
+    for a repository that fills worktrees by clones, what git still writes plus the clones' metadata, kit 48)."""
+    return shutil.disk_usage(primary.parent).free, checkout_cost(primary, ref, primary.parent, block=BLOCK)[0]
 
 
 def batch_guard(primary, ref, batch):
@@ -1349,7 +1582,7 @@ def cmd_start(a):
         disk_guard(primary, wt.parent, f"origin/{base}", adopt=False)
         claimed = claim_at_start(primary, branch, tid, a.task, person)  # kit 40: the last step before anything is created
         try:
-            git(primary, "worktree", "add", "-q", "-b", branch, str(wt), f"origin/{base}")
+            cut_worktree(primary, branch, wt, f"origin/{base}")  # kit 48: filled by clones where the repo asks
         except SystemExit:
             if claimed:
                 release_claim(primary, branch, claimed)
@@ -1465,7 +1698,7 @@ def cmd_resume(a):
     disk_guard(primary, wt.parent, tip, adopt=False)
     claimed = claim_at_start(primary, branch, tid, task, person)
     try:
-        git(primary, "worktree", "add", "-q", "-b", branch, str(wt), tip)
+        cut_worktree(primary, branch, wt, tip)  # kit 48: filled by clones where the repo asks
     except SystemExit:
         if claimed:
             release_claim(primary, branch, claimed)
@@ -2387,21 +2620,28 @@ def robot_task(task, branch, pol):
     return any(isinstance(p, str) and p and name.startswith(p) for p in pol.get("robot_tasks", []) or [])
 
 
-def stub_text(primary, task, branch, base, pin, head, rel, fields, day, sid):
+def stub_text(primary, task, branch, base, pin, head, rel, fields, day, sid, observed=False):
     quoted = {k: "\n".join(v) if v else "(the handoff left this field empty)" for k, v in fields.items()}
     task_name = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", branch.rsplit("/", 1)[-1])
     q = lambda s: '"' + str(s).replace("\\", "\\\\").replace('"', '\\"') + '"'
     fm = [("id", sid), ("title", q(f"{primary.name}: {task_name} landed with decisions or risks in its handoff")),
-          ("type", "signal"), ("status", "open"), ("severity", "low"), ("created", day),
+          ("type", "signal"), ("status", "observed" if observed else "open"), ("severity", "low"), ("created", day),
           ("source_handoff", rel), ("derived_by", "session land"), ("kit_version", KIT_VERSION),
           ("repo", primary.name), ("task", task.get("id", "")), ("branch", branch), ("commit_range", f"{pin[:10]}..{head[:10]}")]
-    lines = ["---"] + [f"{k}: {v}" for k, v in fm if v != ""] + ["---", "",
-             f"# {primary.name}: {task_name} landed with decisions or risks in its handoff", "",
-             "`session land` derived this stub from the session's handoff: the lines below are the handoff's own words, "
+    intro = ("`session land` derived this stub from the session's handoff: the lines below are the handoff's own words, "
              "copied verbatim, because a decision that lives only in a handoff is invisible to the sweeps that read "
              "signals (SIG-DARK-ZONES-FIVE-PRODUCTS-ROOT-CAUSE-2026-10-31 at the Workspaces root, control 1). The kit "
              "wrote nothing beyond this frame. A person or a later session triages it: keep it open as the decision's "
-             "record, raise its severity, or resolve it with `upstream_control_path` and `catch_mechanism`.", ""]
+             "record, raise its severity, or resolve it with `upstream_control_path` and `catch_mechanism`.")
+    if observed:
+        intro = ("This session's handoff recorded decisions or open risks, the land added no signal, and the handoff gave "
+                 "no reason, so `session land` (kit 49, the repository's `signal_stub: unanswered`) quoted the handoff "
+                 "here and the record exists. The lines below are the handoff's own words, copied verbatim; the kit "
+                 "wrote nothing beyond this frame. The status is observed, so the nightly sweep does not turn it into "
+                 "a task. A later session that reads the decision writes the real signal (with a lane if it is open) "
+                 "and may mark this one superseded by it.")
+    lines = ["---"] + [f"{k}: {v}" for k, v in fm if v != ""] + ["---", "",
+             f"# {primary.name}: {task_name} landed with decisions or risks in its handoff", "", intro, ""]
     for k in STUB_FIELDS:
         lines += [f"## {k} (from the handoff)", "", quoted[k], ""]
     lines += ["## Commit range", "",
@@ -2427,7 +2667,11 @@ def task_for_branch(top, branch):
 def _signal_stub(top, primary, pin, task, branch, base):
     # Kit 39 (2026-11-16, process review rank 7, Brien: "Yes, all five"): the per-land stub is off by default. The
     # decision lives in the commit and the Witness event; a repo that wants the old stub sets "signal_stub": true.
-    if policy(top).get("signal_stub") is not True:
+    # Kit 49 (2026-12-16): "signal_stub": "unanswered" writes the stub only when the land's signal advice went
+    # unanswered, and writes it with status observed, which the nightly sweep never routes (rank 7 stopped the stub and
+    # the sweep that had made 175 signals into queue tasks).
+    mode = policy(top).get("signal_stub")
+    if mode is not True and mode != "unanswered":
         EVENT["attrs"]["signal_stub"] = "skipped_off"
         return
     task = task or task_for_branch(top, branch)
@@ -2442,6 +2686,11 @@ def _signal_stub(top, primary, pin, task, branch, base):
     if not (h and h.is_file()):
         EVENT["attrs"]["signal_stub"] = "skipped_no_handoff"
         return
+    if mode == "unanswered":
+        state = signal_state(top, h.read_text(errors="replace"), (pin, "HEAD"))
+        if state != "unanswered":
+            EVENT["attrs"]["signal_stub"] = f"skipped_{state}"
+            return
     fields = handoff_fields(h.read_text(errors="replace"))
     filled = {k: v for k, v in fields.items() if not stub_empty(v)}
     if not filled:
@@ -2465,7 +2714,7 @@ def _signal_stub(top, primary, pin, task, branch, base):
         path, n = sig_dir / f"{stem}-{n}.md", n + 1
     head = git(top, "rev-parse", "HEAD")
     fields = {k: filled.get(k, []) for k in STUB_FIELDS}
-    text = stub_text(primary, task, branch, base, pin, head, rel, fields, day, path.stem)
+    text = stub_text(primary, task, branch, base, pin, head, rel, fields, day, path.stem, observed=(mode == "unanswered"))
     sig_dir.mkdir(parents=True, exist_ok=True)
     wrote = [path]
     ctx = sig_dir / "CONTEXT.md"
@@ -2479,7 +2728,11 @@ def _signal_stub(top, primary, pin, task, branch, base):
     else:
         commit(top, task.get("provider", "claude"), "-q", "--amend", "--no-edit")
     EVENT["attrs"].update(signal_stub="written", signal_stub_fields=len(filled))
-    print(f"signal stub: {path.relative_to(top)} (the handoff's {' and '.join(filled)}, quoted; triage it like any signal)")
+    how = "quoted; triage it like any signal"
+    if mode == "unanswered":
+        EVENT["attrs"]["signal_stub_mode"] = "unanswered"
+        how = "quoted, status observed; write the real signal and this one stays as the quote"
+    print(f"signal stub: {path.relative_to(top)} (the handoff's {' and '.join(filled)}, {how})")
 
 
 def signal_stub_check(top, primary, pin, task, branch, base):
@@ -2492,6 +2745,76 @@ def signal_stub_check(top, primary, pin, task, branch, base):
         EVENT["attrs"].update(signal_stub="error", signal_stub_error=type(e).__name__)
         print(f"note: the signal stub from the handoff could not be written ({type(e).__name__}); the land goes on "
               f"(reported to Witness)")
+
+
+# The signal advice (kit 49). Kit 39 (2026-11-16, process review rank 7) turned the per-land stub off, together with
+# the nightly sweep that had made 175 signals into queue tasks. That left nothing between a handoff that records a decision and a record
+# that carries it. On 2026-12-15 four repositories read handoff_only in the dark-zone scan (73 work commits between
+# them and none a record commit) and a session backfilled 20 signals after the fact. Now
+# `land` asks while the session still has the context. When "Decisions made" or "Unresolved risks or decisions" says
+# more than none and the change adds or changes no `.intent/signals/*.md`, it prints one SIGNAL line and a starting
+# frame for a signal, writes nothing, and goes on. The handoff answers it three ways: the change carries a signal; a
+# `- Signal: <why there is none>` line with words (a bare none is not an answer); or the filled fields name a
+# signal that exists in `.intent/signals/`. A robot session is never asked. `SESSION_HANDOFF_ENFORCE=1`, or
+# "handoff": {"enforce": true} in the policy, refuses before anything is written. A repository whose policy sets
+# "signal_stub": "unanswered" also gets a quoted record (status observed) when the advice goes unanswered, so the
+# gap cannot stay open; the nightly dark-zone emitter remains the catch-net for everything else. Fail-open: an error
+# reports `signal_advice_error` to Witness and the land goes on.
+SIG_ID = re.compile(r"\bSIG-[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]")
+ADVICE_FIELDS = STUB_FIELDS + ("Signal",)
+
+
+def signal_state(top, text, diff):
+    """What a handoff says about its decisions, read over the revision range `diff`: empty (neither field says
+    anything), has_signal (the change adds or changes a signal file), answered_reason (a `- Signal:` line with
+    words), answered_named (a signal file the handoff names exists), or unanswered."""
+    fields = handoff_fields(text, ADVICE_FIELDS)
+    said = {k: v for k, v in fields.items() if k in STUB_FIELDS and not stub_empty(v)}
+    if not said:
+        return "empty"
+    # a signal added or edited counts; the folder's CONTEXT.md and a deleted signal are no record of a decision
+    written = [p for p in name_list(top, "--no-renames", "--diff-filter=ACMR", *diff) if not p.endswith("/CONTEXT.md")]
+    if any(SIGNAL_FILE.search(p) for p in written):
+        return "has_signal"
+    if not stub_empty(fields.get("Signal", [])):
+        return "answered_reason"
+    sig_dir = top / SIGNALS_DIR
+    named = {m for v in list(said.values()) + [fields.get("Signal", [])] for l in v for m in SIG_ID.findall(l)}
+    if sig_dir.is_dir() and any((sig_dir / f"{n}.md").is_file() for n in named):
+        return "answered_named"
+    return "unanswered"
+
+
+def signal_advice_text(rel, fallback):
+    lines = [f"SIGNAL: {rel} records decisions or open risks (Decisions made, Unresolved risks or decisions) and this "
+             "change adds no signal under .intent/signals/. A decision that lives only in a handoff is invisible to the "
+             "sweeps that read signals. Before `session finish`, write one signal per decision or open risk, or add "
+             "`- Signal: none, <why>` to the handoff, commit, and land again. A starting point (nothing is written):",
+             "  .intent/signals/SIG-<SUBJECT-IN-CAPS>-<date>.md",
+             "  ---",
+             "  id: SIG-<SUBJECT-IN-CAPS>-<date>",
+             "  title: \"<what was decided or left open, one line>\"",
+             "  type: signal",
+             "  status: decided | open | observed",
+             "  severity: low | medium | high",
+             "  created: <date>",
+             "  ---",
+             "  <plain words: what was decided or noticed, one concrete instance, why it matters, what would change it>"]
+    if fallback:
+        lines.append("This repository's policy also quotes the handoff into a record (status observed) at this land, "
+                     "so the decision is kept either way; a real signal is still the better record.")
+    return "\n".join(lines)
+
+
+def signal_advice(top, base, text, robot):
+    """Kit 49: the state of this land's decisions. Never raises: an error is reported to Witness and the land goes on."""
+    if robot:
+        return "robot"
+    try:
+        return signal_state(top, text, (f"origin/{base}...HEAD",))
+    except Exception as e:  # noqa: BLE001 - advice is advisory; a land is never stopped by the code that reads it
+        EVENT["attrs"]["signal_advice_error"] = type(e).__name__
+        return "error"
 
 
 # The handoff at land (kit 47). On 2026-12-14 a count of the handoffs four repos carry found most of them landed
@@ -2570,6 +2893,16 @@ def handoff_at_land(top, base, task, t, h):
         print(f"HANDOFF: {rel} leaves {names} blank. A later session reads this record cold: fill them (write none "
               "where there is nothing to say), commit, and land again before `session finish`. "
               "SESSION_HANDOFF_ENFORCE=1 makes this a refusal.")
+    state = signal_advice(top, base, text, robot)
+    EVENT["attrs"]["signal_advice"] = state
+    if state == "unanswered":
+        if handoff_enforced(top):
+            EVENT["attrs"]["reason"] = "handoff_no_signal"
+            sys.exit(f"session: refused: the handoff {rel} records decisions or risks, this change adds no signal under "
+                     ".intent/signals/ and the handoff gives no reason (SESSION_HANDOFF_ENFORCE=1, or handoff.enforce in "
+                     ".agents/repository-policy.json). Nothing was changed or pushed. Write the signal, or add "
+                     "`- Signal: none, <why>` to the handoff, commit, and land again")
+        print(signal_advice_text(rel, policy(top).get("signal_stub") == "unanswered"))
     return text if text != old else None
 
 
