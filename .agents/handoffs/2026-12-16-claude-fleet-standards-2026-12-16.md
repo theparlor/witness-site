@@ -1,0 +1,18 @@
+# Agent handoff: fleet-standards-2026-12-16
+
+- Status: complete
+- Provider/agent: claude
+- Objective: Root CONTEXT.md with the class declaration, a site check before every land, README dash glyph removed, the 2026-11-23 handoff filled and handoffs enforced
+- Worktree and branch: `../witness-site-wt-2026-12-16-fleet-standards-2026-12-16`, `agent/claude/2026-12-16-fleet-standards-2026-12-16`
+- Base and head commits: base `2eefc96`; head recorded at merge.
+- Owned paths: `CONTEXT.md`, `README.md`, `.gitignore`, `.intent/CONTEXT.md`, `tools`, `tests`, `.agents/repository-policy.json`, `.agents/handoffs/2026-11-23-claude-site-wording-2026-11-23.md`
+- Changed paths: `CONTEXT.md` (new), `.intent/CONTEXT.md` (new), `tools/site_check.py` (new), `tools/CONTEXT.md` (new), `tests/test_site_check.py` (new), `tests/CONTEXT.md` (new), `README.md`, `.gitignore`, `.agents/repository-policy.json`, `.agents/handoffs/2026-11-23-claude-site-wording-2026-11-23.md`
+- Canonical inputs: the fleet bar of 2026-12-16 (session kit 49) and the audit of this repo against it; `Core/frameworks/methodology-library/meta/harness-discipline-spec.md` section 2.5 for the class declaration; the site check, its tests and the root CONTEXT.md of the lodestone-site repo as the pattern for this one
+- Generated outputs: none
+- External reads: the harness discipline spec and the sibling site repos' CONTEXT.md, policy and site check files, read only
+- External writes: none
+- Checks and results: `python3 tools/site_check.py` exit 0 ("site check ok", 9 files read). The same check run on the tree before the README edit exited 1 and named the em dash at README.md line 2, so the gate fails on a real fault. `python3 tests/test_site_check.py` ran 27 tests, all passing, exit 0. `.agents/bin/portability-check` exit 0. `python3 .agents/bin/agent_repo_audit.py --check` exit 0, "OK: no findings".
+- Decisions made: (1) The site check and its tests are the two `pre_land` commands, so a land that drops the robots tag, opens robots.txt or brings a banned mark back is refused. Both are copied from the lodestone-site repo, where they were written for the same page shape. (2) The check skips `.agents/` and `.intent/`, which machines write, so a kit update or a retirement record can never be refused by it. (3) `"handoff": {"enforce": true}` is set in the policy, so a land with a blank handoff field is refused; robot sessions are filled and never refused. (4) The repo is declared document-shaped in the root CONTEXT.md frontmatter: the only code is the lint and it runs only inside a land. (5) The 2026-11-23 handoff had its two blank fields (Objective, Changed paths) filled from that session's two commits, each marked with the fill date and its source; nothing else in it was touched. (6) The ladder fields (exposure, loss, label) are left for the shared classifier to set, not typed by hand.
+- Signal: none, each decision is written where the next reader meets it: CONTEXT.md (sections "What runs before every land" and "Why most tests, evals and telemetry do not apply"), the policy file and the check's own header comment.
+- Unresolved risks or decisions: Making the page public is still an open decision for the owner; when it is made, the robots files and the site check change in one commit. The kit-written records here (handoff template, residue, retirement manifests) still carry no or partial frontmatter; that is fixed once in the kit source, not in this repo. `.agents/` has no CONTEXT.md of its own for the same reason: the kit installer owns that folder.
+- Safest next action: none needed here. If a later land is refused by the site check, read its findings and fix the page, never the check, unless the page is being made public on purpose.

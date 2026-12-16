@@ -1,0 +1,22 @@
+{
+  "id": "2026-12-16-claude-fleet-standards-2026-12-16",
+  "provider": "claude",
+  "status": "complete",
+  "branch": "agent/claude/2026-12-16-fleet-standards-2026-12-16",
+  "worktree": "../witness-site-wt-2026-12-16-fleet-standards-2026-12-16",
+  "base_commit": "2eefc96",
+  "objective": "Root CONTEXT.md with the class declaration, a site check before every land, README dash glyph removed, the 2026-11-23 handoff filled and handoffs enforced",
+  "owned_paths": [
+    "CONTEXT.md",
+    "README.md",
+    ".gitignore",
+    ".intent/CONTEXT.md",
+    "tools",
+    "tests",
+    ".agents/repository-policy.json",
+    ".agents/handoffs/2026-11-23-claude-site-wording-2026-11-23.md"
+  ],
+  "started": "2026-12-16T13:29:50-05:00",
+  "handoff": ".agents/handoffs/2026-12-16-claude-fleet-standards-2026-12-16.md",
+  "landed": "2026-12-16T13:32:01-05:00"
+}

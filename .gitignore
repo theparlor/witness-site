@@ -4,3 +4,7 @@
 # Intent session.end shards (one per machine, written by the session-end hook).
 # Nothing in this repo reads them; ignored so the primary and worktrees never churn (2026-10-02).
 .intent/events/events.*.jsonl
+
+# Python bytecode from a run of the site check or its tests: never repo content
+__pycache__/
+*.pyc

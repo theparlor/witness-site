@@ -5,5 +5,10 @@
   "generator_maps": [],
   "non_durable_path_literals": ["/private/tmp/claude-", "/tmp/claude-"],
   "non_durable_path_scan_suffixes": [".py", ".sh", ".json", ".yaml", ".yml", ".toml", ".cfg", ".ini"],
-  "ask_paths": []
+  "ask_paths": [],
+  "pre_land": [
+    {"name": "site check (robots tags, banned marks)", "run": ["{python}", "tools/site_check.py"], "timeout_s": 30},
+    {"name": "site check tests", "run": ["{python}", "tests/test_site_check.py"], "timeout_s": 60}
+  ],
+  "handoff": {"enforce": true}
 }
