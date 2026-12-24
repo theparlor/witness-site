@@ -46,6 +46,24 @@ work to a possibly public origin. On such an origin the commit hook's backup and
 private backup remote when the policy names one (`private_backup_remote`); otherwise the work stays on this machine
 (a local tag; the backup record says kept-local, not remotely durable) and retire's ledger row and manifest land in
 the Workspaces root, as for an archived origin, never on the public repository's main.
+
+Kit 50 (2026-12-19): a tag that carries a file over GitHub's 100 MB limit takes the archived origin's route too. The
+nightly typed-edge record passed the limit on 2026-12-17, and three Core/reference worktrees could not be retired:
+retire pushed the archive tag, GitHub refused it (GH001), and nothing was removed. Before the push, ensure_tag reads
+the blobs the push would send (reachable from the tip, from no remote-tracking ref); one over MAX_FILE_BYTES keeps
+the tag local without trying, so the file is never sent anywhere. A push GitHub refuses with its file-size text
+(GH001, "exceeds GitHub's file size limit", "large files detected") is read the same way; every other refusal fails
+as before. retire() then keeps the tag local, lands the ledger row and manifest in the Workspaces root, removes the
+worktree, leaves the backup ref alone, and records why (tag_remote "local", tag_kept_local
+"github-file-size-limit", the files and their sizes). A second retire of the same tip reuses an archive tag of the
+same branch that already pins it, whatever date it carries, so a retirement stopped on an earlier day makes no
+second tag.
+
+Kit 51 (2026-12-19): a manifest never replaces another. Manifests are named for the minute (RET-<date>-<source>-
+<HHMM>.md), and two Core/reference retires in one minute wrote the same name, so the second replaced the first's
+manifest on main. manifest_name() adds -2, -3 while origin/<base> already holds the name, and the record commit
+refuses to change a manifest already on origin (a race between the two reads), so nothing is landed and a second
+run takes the next name.
 """
 import filecmp
 import hashlib
@@ -72,6 +90,8 @@ DROP_PARTS = {".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "
 DROP_PREFIXES = (".entire/tmp/", ".entire/logs/")
 DROP_NAMES = {".DS_Store"}
 ARCHIVED_RE = re.compile(r"archived|read-only", re.I)
+FILE_LIMIT_RE = re.compile(r"GH001|exceeds GitHub's file size limit|large files detected", re.I)  # kit 50
+FILE_LIMIT_REASON = "github-file-size-limit"
 VISIBILITY_TTL_S = 86400  # a visibility read is cached a day per clone, in the file the reaper's own read uses
 GITHUB_API = "https://api.github.com"  # SESSION_GITHUB_API overrides it (tests point it at a local stand-in)
 LEDGER_HEAD = """---
@@ -123,6 +143,16 @@ RETIRE_INTRO = ("These worktrees were retired with their work NOT on main: aband
 
 class OriginArchived(RuntimeError):
     """The origin refused a push because GitHub archived the repository (read-only)."""
+
+
+class FileTooLarge(RuntimeError):
+    """Kit 50: the push carries a file over GitHub's 100 MB limit. Either GitHub refused it (GH001) or ensure_tag
+    found such a blob among the objects the push would send and did not try. The tag then exists locally only;
+    .tag names it and .files lists (path, MB) when known. A RuntimeError, so a caller that does not know it fails as
+    it did before kit 50."""
+    reason = FILE_LIMIT_REASON
+    tag = None
+    files = ()
 
 
 def git(cwd, *a, timeout=GIT_TIMEOUT, env=None):
@@ -274,14 +304,71 @@ def backup_destination(repo, visibility=None):
 
 def push(cwd, *refspecs, timeout=GIT_TIMEOUT, remote="origin"):
     """Push to origin (or `remote`). Raises OriginArchived when GitHub refuses because the repository is archived,
-    RuntimeError for any other refusal."""
+    FileTooLarge when it refuses a file over its 100 MB limit (kit 50), RuntimeError for any other refusal."""
     rc, _, err = git(cwd, "push", "-q", remote, *refspecs, timeout=timeout)
     if rc == 0:
         return
     msg = " ".join(err.split())
     if ARCHIVED_RE.search(msg):
         raise OriginArchived(f"origin is archived (read-only): {msg[:200]}")
+    if FILE_LIMIT_RE.search(msg):
+        e = FileTooLarge(f"GitHub refuses a file over its 100 MB limit (GH001): {msg[:200]}")
+        e.files = tuple((p, float(mb)) for p, mb in re.findall(r"File (\S.*?) is ([\d.]+) MB; this exceeds", msg))
+        raise e
     raise RuntimeError(f"push {' '.join(refspecs)}: {msg[:200]}")
+
+
+def unpushed_big_blobs(cwd, sha, limit=None):
+    """Kit 50: [(path, MB)] of blobs over `limit` (MAX_FILE_BYTES when None) that pushing `sha` would send, read as
+    the objects reachable from it and from no remote-tracking ref. [] when there are none or when git cannot tell
+    (a failure or a timeout): the push then goes ahead and GitHub's own answer is read, as before kit 50."""
+    limit = MAX_FILE_BYTES if limit is None else limit
+    rc, objs, _ = git(cwd, "rev-list", "--objects", sha, "--not", "--remotes")
+    if rc or not objs.strip():
+        return []
+    rc, out = git_bytes(cwd, "cat-file", "--batch-check=%(objecttype) %(objectsize) %(rest)",
+                        data=(objs + "\n").encode("utf-8", "surrogateescape"))
+    if rc:
+        return []
+    big = []
+    for line in out.decode("utf-8", "replace").splitlines():
+        kind, _, rest = line.partition(" ")
+        size, _, path = rest.partition(" ")
+        if kind == "blob" and size.isdigit() and int(size) > limit:
+            big.append((path or "?", round(int(size) / (1 << 20), 1)))
+    return big
+
+
+def files_text(files):
+    """`a at 101.0 MB, b at 100.2 MB` for a record or a message."""
+    return ", ".join(f"{p} at {mb} MB" for p, mb in files) if files else "a file"
+
+
+def refused_text(files):
+    """`GitHub refuses a at 101.0 MB, over its 100 MB limit` (kit 51 wording)."""
+    return f"GitHub refuses {files_text(files)}, over its 100 MB limit" if files else "GitHub refuses a file over its 100 MB limit"
+
+
+def tag_for_tip(primary, tag, sha):
+    """Kit 50: an archive tag of the same branch as `tag` (archive/<branch>-<date>[-n]) that already pins `sha`,
+    whatever date it carries; `tag` itself first, else the oldest. None when there is none. A retirement stopped on
+    an earlier day then reuses its tag instead of making a second one for the same commit."""
+    m = re.match(r"^(.*)-\d{4}-\d{2}-\d{2}$", tag)
+    if not m:
+        return None
+    pat = re.compile(rf"^{re.escape(m.group(1))}-\d{{4}}-\d{{2}}-\d{{2}}(?:-\d+)?$")
+    rc, out, _ = git(primary, "for-each-ref", "--format=%(refname:short) %(objectname) %(*objectname)",
+                     f"refs/tags/{m.group(1)}-*")
+    if rc:
+        return None
+    hits = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and pat.match(parts[0]) and parts[-1] == sha:
+            hits.append(parts[0])
+    if tag in hits:
+        return tag
+    return sorted(hits)[0] if hits else None
 
 
 def tag_name(branch, folder, date):
@@ -291,7 +378,9 @@ def tag_name(branch, folder, date):
 def ensure_tag(primary, tag, sha, remote="origin"):
     """Create (or reuse when it already pins `sha`) the archive tag and push it (to origin, or `remote`; None pushes
     nothing and keeps the tag local). Returns the tag actually used.
-    Raises OriginArchived with .tag set when origin is read-only: the tag then exists locally only."""
+    Raises OriginArchived with .tag set when origin is read-only: the tag then exists locally only.
+    Raises FileTooLarge with .tag and .files set when the push would carry a blob over MAX_FILE_BYTES (not tried) or
+    GitHub refused one (kit 50): the tag then exists locally only."""
     name, n = tag, 1
     while True:
         rc, have, _ = git(primary, "rev-parse", "-q", "--verify", f"refs/tags/{name}^{{commit}}")
@@ -306,9 +395,14 @@ def ensure_tag(primary, tag, sha, remote="origin"):
         name = f"{tag}-{n}"
     if remote is None:
         return name
+    big = unpushed_big_blobs(primary, sha)
+    if big:  # kit 50: never send a file GitHub refuses; the tag stays local
+        e = FileTooLarge(f"{refused_text(big)}, so the tag was not pushed")
+        e.tag, e.files = name, tuple(big)
+        raise e
     try:
         push(primary, f"refs/tags/{name}", remote=remote)
-    except OriginArchived as e:
+    except (OriginArchived, FileTooLarge) as e:
         e.tag = name
         raise
     return name
@@ -815,7 +909,9 @@ def manifest_section(c):
         lines.append(f"- Repository: {c['repo_note']}")
     lines += [f"- Path: `{tilde(w['path'])}` ({c['kind']} worktree)",
               f"- Branch: `{branch}`, tip `{w['head'][:8]}`, last commit {info['last'] or 'unknown'}",
-              f"- Tag: `{c['tag']}`" + (" (local to this machine's clone: origin is archived)" if c.get("archived") else ""),
+              f"- Tag: `{c['tag']}`" + (" (local to this machine's clone: origin is archived)" if c.get("archived")
+                                        else f" (local to this machine's clone: {c['tag_local']})"
+                                        if c.get("tag_local") else ""),
               f"- Landing on main: {c['how']}"]
     if c.get("why_retired"):
         lines.append(f"- Why retired: {c['why_retired']}")
@@ -856,9 +952,32 @@ def ledger_note(repo, base, date, name, tag, tip, text, manifest=""):
                        f"retire: {name}: {cell[:60]}")
 
 
-def build_record(primary, base, cands, date, stamp, source="worktree-reaper", intro=None):
-    """{repo-relative path: function(origin's bytes or None) -> new bytes} for the one record commit."""
-    name = f"RET-{date}-{source}-{stamp}.md"
+def manifest_name(repo, base, date, source, stamp):
+    """Kit 51: RET-<date>-<source>-<stamp>.md, with -2, -3 added while origin/<base> already holds that name."""
+    stem = f"RET-{date}-{source}-{stamp}"
+    name, n = f"{stem}.md", 1
+    while git_bytes(repo, "cat-file", "-e", f"origin/{base}:.intent/retirements/{name}")[0] == 0:
+        n += 1
+        name = f"{stem}-{n}.md"
+    return name
+
+
+def new_manifest(name, text):
+    """Kit 51: the record commit's maker for a manifest. A different manifest already on origin under the name
+    stops the land (RuntimeError) instead of being replaced; the same bytes again are fine."""
+    data = text.encode()
+
+    def make(cur):
+        if cur is not None and cur != data:
+            raise RuntimeError(f"{name} already holds another manifest on origin; nothing was landed, run again")
+        return data
+    return make
+
+
+def build_record(primary, base, cands, date, stamp, source="worktree-reaper", intro=None, name=None):
+    """{repo-relative path: function(origin's bytes or None) -> new bytes} for the one record commit. `name` is the
+    manifest's file name; by default the first free one for the minute (kit 51)."""
+    name = name or manifest_name(primary, base, date, source, stamp)
     label = "Worktree reaper pass" if source == "worktree-reaper" else "Worktree retirement"
     body = [f"---\ntitle: {label} {date} {stamp[:2]}:{stamp[2:]}\ntype: retirement-manifest\n"
             f"maturity: final\ncreated: {date}\n---\n",
@@ -866,7 +985,7 @@ def build_record(primary, base, cands, date, stamp, source="worktree-reaper", in
             intro or REAPER_INTRO]
     body += [manifest_section(c) for c in cands]
     text = "\n".join(body)
-    files = {f".intent/retirements/{name}": lambda cur: text.encode()}
+    files = {f".intent/retirements/{name}": new_manifest(name, text)}
     rows = []
     for c in cands:
         n = residue_count(c["residue"])
@@ -1441,8 +1560,9 @@ def snapshot(wt, message):
 def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="kit", how=None, idle_h=None,
            dry_run=False, root=None, now=None):
     """Retire one linked worktree whose work may not be on main. Returns a dict: action (retired, would-retire,
-    refused, error), reason, tag, snapshot (paths folded in), archived, route, freed_mb, moved_files, wip_dropped.
-    Never raises for a refusal: the dict says why and nothing was changed."""
+    refused, error), reason, tag, snapshot (paths folded in), archived, route, freed_mb, moved_files, wip_dropped, and
+    (kit 50) tag_kept_local "github-file-size-limit" with too_large_files [(path, MB)] when GitHub refuses a file the
+    tag carries. Never raises for a refusal: the dict says why and nothing was changed."""
     primary, wt = Path(primary), Path(wt)
     base = base or default_branch(primary)
     rec = {"action": "refused", "reason": "", "worktree": str(wt), "tag": None, "snapshot": [], "archived": False}
@@ -1478,12 +1598,23 @@ def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="
                          "keep): " + ", ".join(plan["work"][:8]))
         return rec
     rec["snapshot"] = sorted({p for _, p in entries})
+    # kit 50: a file over GitHub's limit among what the tag push would send keeps the tag local (read-only here)
+    _, head0, _ = git(wt, "rev-parse", "HEAD")
+    big0 = unpushed_big_blobs(primary, head0) if head0 else []
     if dry_run:
         rec["action"] = "would-retire"
         rec["reason"] = (reason or "retired") + f"; {len(rec['snapshot'])} uncommitted path(s) to snapshot"
         if plan["replace"] or plan["aside"]:
             rec["reason"] += (f"; {len(plan['replace'])} newer ignored copy(ies) would take the primary's place and "
                               f"{len(plan['aside'])} older one(s) would be set aside, both sides archived")
+        day = (datetime.fromtimestamp(now) if now else datetime.now()).strftime("%Y-%m-%d")
+        again = tag_for_tip(primary, tag_name(branch, wt.name, day), head0) if head0 and not rec["snapshot"] else None
+        if again:
+            rec["reason"] += f"; the archive tag {again} already pins its tip and would be reused"
+        if big0:
+            rec["reason"] += (f"; the archive tag would stay local, because {refused_text(big0)}, and the ledger row "
+                              "and manifest would go to the Workspaces root")
+            rec.update(tag_remote="local", tag_kept_local=FILE_LIMIT_REASON, too_large_files=big0)
         return rec
     # kit 37: unlanded work goes to origin only when origin is known to be private. Read before anything changes, so a
     # public or unknown origin with nowhere private for the record refuses with the worktree exactly as it was.
@@ -1497,6 +1628,12 @@ def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="
             rec["reason"] = (f"origin is {vis}, so this unlanded work is not pushed there, and no Workspaces root with a "
                              "private origin was found to hold its ledger row and manifest; nothing was changed")
             return rec
+    if big0 and dest is not None:  # kit 50: the record will need the Workspaces root; refuse now if there is none
+        ws0 = Path(root) if root else workspaces_root(primary)
+        if ws0 is None or os.path.realpath(ws0) == os.path.realpath(primary):
+            rec["reason"] = (f"{refused_text(big0)}, so this work's archive tag would stay local, and no Workspaces "
+                             "root was found to hold its ledger row and manifest; nothing was changed")
+            return rec
     os.environ["SESSION_WIP_BACKUP"] = "0"  # this process's own commits push no backup ref
     note = {}  # where the ledger row went, once it has (kit 42)
     when = datetime.fromtimestamp(now) if now else datetime.now()
@@ -1509,12 +1646,20 @@ def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="
                             "never lands on main. Recover from the archive tag.") if rec["snapshot"] else None
         _, head, _ = git(wt, "rev-parse", "HEAD")
         tag = tag_name(branch, wt.name, date)
-        archived = False
+        tag = tag_for_tip(primary, tag, head) or tag  # kit 50: an earlier day's tag for this tip is reused
+        archived, too_large = False, None
         try:
             tag = ensure_tag(primary, tag, head, remote=dest)
         except OriginArchived as e:
-            tag, archived = getattr(e, "tag", tag), True
+            tag, archived = getattr(e, "tag", None) or tag, True
+        except FileTooLarge as e:
+            tag, too_large = getattr(e, "tag", None) or tag, e
         rec.update(tag=tag, archived=archived, withheld=withheld, snapshot_commit=snap or "")
+        if too_large is not None:
+            big = list(too_large.files) or unpushed_big_blobs(primary, head)
+            rec.update(tag_remote="local", remote_durable=False, tag_kept_local=FILE_LIMIT_REASON,
+                       too_large_files=big)
+            too_large_text = f"{refused_text(big)}, so the tag was not pushed"
         residue = empty_residue()
         residue["snapshot"], residue["carry"], residue["dup"] = rec["snapshot"], plan["carry"], plan["dup"]
         residue["replace"], residue["aside"] = plan["replace"], plan["aside"]
@@ -1524,7 +1669,11 @@ def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="
              "info": commit_info(wt, base), "why_retired": reason or "retired by hand", "archived": archived,
              "aside_archive": aside_rel,
              "why": f"Retired, work not on main: {reason or 'retired by hand'}"
-                    + (f"; {len(rec['snapshot'])} uncommitted path(s) in its snapshot" if rec["snapshot"] else "")}
+                    + (f"; {len(rec['snapshot'])} uncommitted path(s) in its snapshot" if rec["snapshot"] else "")
+                    + (f"; tag kept local ({FILE_LIMIT_REASON}: {files_text(rec['too_large_files'])})"
+                       if too_large is not None else "")}
+        if too_large is not None:
+            c["tag_local"] = too_large_text
         stamp = when.strftime("%H%M")
         message = (f"retire: {wt.name}, work not on main, kept on {tag}\n\n{reason or 'retired by hand'}")
         # kit 42: the last look before the record lands. Until then the record landed first and the file moves after
@@ -1534,10 +1683,11 @@ def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="
             raise RuntimeError(f"{clash[0]}" + (f" and {len(clash) - 1} more" if len(clash) > 1 else "")
                                + ": the primary gained a different copy while this ran; no ledger row was written, "
                                f"the tag {tag} holds the tip, and the worktree is left. Run retire again")
-        if archived or withheld:
+        if archived or withheld or too_large is not None:
             ws = Path(root) if root else workspaces_root(primary)
             if ws is None or os.path.realpath(ws) == os.path.realpath(primary):
-                raise RuntimeError(("origin is archived" if archived else f"origin is {vis}")
+                raise RuntimeError(("origin is archived" if archived else f"origin is {vis}" if withheld
+                                    else "GitHub refuses a file over its 100 MB limit in this work")
                                    + " and no Workspaces root was found to hold the ledger row; the "
                                    f"tag {tag} is local; nothing else was changed")
             if withheld and origin_visibility(ws) != "private":
@@ -1547,6 +1697,8 @@ def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="
             rel = os.path.relpath(primary, ws)
             c["repo_note"] = (f"`{rel}` (its origin on GitHub is archived, read-only, so the tag lives only in this "
                               "machine's clone and this record is kept in the Workspaces root)" if archived else
+                              f"`{rel}` ({too_large_text}; the tag lives only in this machine's clone, not remotely "
+                              "durable, and this record is kept in the Workspaces root)" if too_large is not None else
                               f"`{rel}` (its origin is {vis}, so this unlanded work is not pushed there: the tag is "
                               + ("on the private backup remote" if dest else "only in this machine's clone, not "
                                  "remotely durable") + ", and this record is kept in the Workspaces root)")
@@ -1559,9 +1711,9 @@ def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="
         if recorded(led[0], led[1], tag):  # an earlier run recorded this tag and stopped: one record, not two
             route, ref, note["again"] = "already-recorded", "", True
         else:
-            mname = f"RET-{date}-{source}-{stamp}.md"
+            mname = manifest_name(led[0], led[1], date, source, stamp)  # kit 51: never another retire's name
             route, ref = land_record(led[0], led[1], build_record(led[0], led[1], [c], date, stamp, source=source,
-                                                                  intro=RETIRE_INTRO), message)
+                                                                  intro=RETIRE_INTRO, name=mname), message)
             note["manifest"] = f"[{mname}]({mname})"
         note["landed"] = True
         rec.update(route=route, record=ref)
@@ -1569,7 +1721,9 @@ def retire(primary, wt, *, base=None, reason="", source="session-retire", kind="
         rec["kept_aside"] = aside_rel or ""
         rec["moved_files"] = carry_ignored(primary, wt, plan["carry"])
         rec["freed_mb"] = remove_worktree(primary, wt, branch, tag)
-        rec["wip_dropped"] = False if archived or withheld else drop_wip(primary, branch, tips=(head,))
+        # kit 50: a tag kept local leaves the backup ref alone too; it may hold the only remote copy of earlier commits
+        rec["wip_dropped"] = (False if archived or withheld or too_large is not None
+                              else drop_wip(primary, branch, tips=(head,)))
         rec["action"] = "retired"
         rec["reason"] = reason or "retired by hand"
         if note.get("again"):

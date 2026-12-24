@@ -360,7 +360,7 @@ checkout (measured on that repository: 78 s against 37 s, for 104 MB of disk aga
 removes the worktree as before; removing a clone frees only its own metadata and whatever the
 session wrote.
 
-### Content changes over 25 files land as a reviewed diff (KF-11, kits 23 and 34)
+### Content changes over 25 files land as a reviewed diff (KF-11, kits 23, 34, 52 and 53)
 
 On 2 October 2026 agents rewrote about 1,450 private files in place across many repos and landed
 them the same day, unread. Rule KF-11 of the knowledge farm rules
@@ -394,9 +394,10 @@ not dodge them:
 When either passes 25, `land` prints a `KF-11 ADVISORY` naming the counts and the rule, writes a
 per-file table (path, change, lines added and removed) between `<!-- kf11:start -->` and
 `<!-- kf11:end -->` in the session's handoff, commits it with the work, and reports `kf11` in its
-Witness event (`under`, `advisory`, `reviewed_pr`, `refused`, `approved` or `rejected`, with the
-three counts, `kf11_verdict` and `kf11_not_prose_files`, the paths left out as code or machine-written
-data). The handoff is the PR description on the PR route, so the reviewer reads the table there.
+Witness event (`under`, `advisory`, `reviewed_pr`, `refused`, `approved`, `reviewed` or `rejected`,
+with the three counts, `kf11_verdict`, `kf11_not_prose_files`, the paths left out as code or
+machine-written data, and `kf11_review`, what the automated review answered). The handoff is the PR
+description on the PR route, so the reviewer reads the table there.
 
 The block carries the reviewer's answer on one line (kit 34). Until someone answers it reads
 `- Reviewer verdict: (blank)`. The reviewer's yes or no is written back by the land that follows
@@ -411,14 +412,62 @@ committed on the session branch, and refuses the land (exit status 1, nothing pu
 on a land under the threshold has no block to go in: a `no` still refuses, a `yes` is noted and
 not recorded. The reviewer's name stays in the handoff; Witness gets only `yes`, `no` or `blank`.
 
-Today it is advisory and the land goes on. To land for review, run
+With no verdict and no `--no-merge`, the review is the repository's automated land review (kit 53).
+Brien ruled this on 24 December 2026: no person reads diffs at the rate agents land them, and the
+land review had been skipping changes that were only documents, which are what the rule is about.
+When the land holds content, `land` writes a request file (the land's content files, and where the
+answer goes) and names it to the pre-land commands in `SESSION_KF11_REQUEST`. A land review that
+knows the contract reads the prose and data with the code and writes one JSON answer. After the
+pre-land commands, `land` writes that answer into the block on its own line, `- Automated review:`,
+and takes one of these routes:
+
+- **A full read with nothing important about the content.** That is the review. The land goes on
+  and nobody else is asked; the verdict line stays blank and the block says no person was asked
+  to answer it. Under enforcement the land goes through a PR and merges.
+- **An important finding about the content.** A person is asked: the land takes the PR route and
+  the PR is left open, whatever flags were passed. The block names the report and the numbers of
+  the findings. Their words stay in the report, on the machine that ran the land, because a
+  finding can name people. The person answers with the verdict flags, as on any review route, and
+  what the review found stays in the block beside the answer. The finding stands until a person
+  answers yes, or the content changes and a full read of it comes back clean. A later read that
+  fails, is skipped or does not raise the finding again does not lift it, and neither does a
+  change to the code alone or a person's no (which refuses that land). Auto-merge that an
+  earlier land armed on the PR is turned off before the branch is pushed, as it is on any land
+  left open for a person, and on a person's no.
+- **No full read.** No answer (the repository declares no land review, or it was off), a review
+  that failed or was skipped, or a read the reviewer could not finish is written as
+  `- Automated review: none.` with the reason, never as a review. The land then goes on as advice
+  or is refused under enforcement.
+
+A land that holds no content files of its own (over the threshold only by the session's or the
+day's count) sends no request, and its block says there was nothing to read. A land stopped by a
+pre-land command before the answer is read leaves `- Automated review: not recorded yet`, and the
+next land asks again; if the answer already names a content finding, that is written before the
+land stops. A verdict and `--no-merge` send no request: there a person is the reviewer. Each
+settled line ends with a content mark, a short hash of the land's content files as they stand. On
+a person's route an earlier clean read stays in the block only while the mark still matches, so a
+read is never shown beside content it did not read; an earlier finding always stays, and says so
+when the content has moved on. A finding that stands is kept in the block and in this clone's
+ledger, so a handoff written again without its block does not lose it, and while it stands the
+land stays on the review path even when taking files out has put the change under the threshold.
+A land that reuses an open PR rewrites its description from the handoff, so the person asked reads
+the block as it is now.
+
+Where no full read came back, the rule is advisory today and the land goes on. Such a land asks
+nobody (kit 52): its block says that it went through without a person reading it, and its blank
+verdict line is the record of that, never a question waiting for anyone. The only writer of the verdict line is a `land`, so once the change is
+in there is nothing for a person to fill. On a review route (`--no-merge`, enforcement, a verdict
+passed, a change that touches an ask path) the block tells the reviewer how to answer, as before.
+A change that touches an ask path keeps the instruction under `--local` too, because a refused push
+still leaves its PR open for a person. To land for review, run
 `python3 .agents/bin/session land --no-merge`: it opens a PR and leaves it for a human, with the
 verdict line blank. After the review, `session land --kf11-verdict yes --kf11-reviewer NAME` from
 the same worktree records the answer and merges that same PR (a yes on a branch that is on origin
 takes the PR route). `SESSION_KF11_ENFORCE=1`, or `"kf11": {"enforce": true}` in
 `.agents/repository-policy.json`, turns the advisory into a refusal (exit status 1, nothing pushed)
-of every route but `--no-merge`, unless the verdict is yes: then the land goes through a PR (the
-route the rule names) and merges.
+of every route but `--no-merge`, unless the verdict is yes or the automated review read the content
+in full and found nothing important in it: then the land goes through a PR (the route the rule
+names) and merges.
 
 ### No commit on the primary, and one session per working tree (kit 28)
 
@@ -497,7 +546,13 @@ so only in a log nobody reads. Four changes:
   live in `.agents/bin/retirement.py`, shared with the reaper. Since kit 42 the record lands only
   after a last look at the ignored files that are to move; when a later step still stops, a second
   ledger row says NOT FINISHED and names where the worktree is, and running `retire` again finishes
-  it with no second manifest and a row that says it finished.
+  it with no second manifest and a row that says it finished. Since kit 50 a committed file over
+  GitHub's 100 MB limit takes the archived origin's route: retire finds it among what the tag push
+  would send and does not push (a push GitHub refuses with GH001 is read the same way), keeps the tag
+  local, lands the record in the Workspaces root, and removes the worktree; the record says
+  `github-file-size-limit` and names the file. A second retire of the same tip reuses the archive tag an
+  earlier day made for it. Since kit 51 a manifest named for a minute that already has one takes -2,
+  -3, and the record commit never replaces a manifest already on origin.
 - **Robot runs.** A scheduled job's session is a robot's when its task name (the branch's last segment
   without the `YYYY-MM-DD-` the kit adds) starts with a prefix listed in this repo's
   `.agents/repository-policy.json`, or when it was started with `session start <task> --robot`
