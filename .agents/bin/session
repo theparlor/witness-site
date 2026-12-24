@@ -40,6 +40,13 @@ reviewed diff): advisory, with a review summary in the handoff; SESSION_KF11_ENF
 Kit 34: only prose and data files count (markdown, text, YAML, JSON, CSV; not code, and not JSON or YAML under a
 fixtures folder or stamped by its generator), and the review block carries a verdict line that
 `land --kf11-verdict yes|no --kf11-reviewer NAME` fills with who and when; a no refuses the land.
+Kit 52: an advisory land that merges with no verdict writes a block that says nobody is asked; its blank verdict
+line is the record that no person read the change, not a question waiting for anyone. A change that touches an
+ask path is held for a person, so its block keeps the instruction.
+Kit 53: on a land over the threshold with no verdict and no --no-merge, the repository's land review is asked to
+read the content too (SESSION_KF11_REQUEST names the request to the pre-land commands) and its answer is written
+into the block as the review. A clean read lands and nobody else is asked; an important finding about the
+content leaves a pull request open for a person; no full read is written as no review.
 `commit-guard`, run by .agents/hooks/pre-commit, refuses a commit on the primary checkout and, in a worktree `start`
 pinned, a commit on another branch or from another session; `status` names paths staged on the primary (kit 28).
 Kit 29: after every commit on an agent/* or claude/* branch, .agents/hooks/post-commit runs `wip-backup` in the
@@ -693,7 +700,8 @@ def run_pre_land(top, commands):
             started = time.monotonic()
             try:
                 proc = subprocess.Popen(argv, cwd=top, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, SESSION_PRE_LAND=name), start_new_session=True)
+                                        env={**{k: v for k, v in os.environ.items() if k != KF11_REQUEST_ENV},
+                                             "SESSION_PRE_LAND": name, **PRE_LAND_ENV}, start_new_session=True)
             except OSError as e:
                 EVENT["attrs"].update(reason="pre_land", pre_land=name[:80])
                 sys.exit(f"session: pre-land check {name!r} failed (it could not start: {e}); fix it and land again")
@@ -2248,6 +2256,64 @@ KF11_ROWS = 300  # rows of the per-file table in the handoff; the whole diff is 
 KF11_VERDICT_LINE = re.compile(r"^- Reviewer verdict: (.*?)\s*$", re.M)
 KF11_VERDICT_SET = re.compile(r"^(yes|no), by (.+), at (\S+)$")
 KF11_VERDICT_BLANK = "(blank)"
+# Who the block speaks to (kit 52). On a review route (--no-merge, enforcement, a verdict passed, a change that
+# touches an ask path) a person reads it, so it tells them how to answer. An advisory land that merges with no
+# verdict has nobody to answer it, and the only writer of the verdict line is a later `land`, so a block that asks
+# for a yes or no there reads as work a person still owes on a change that is already in. That block says nobody
+# is asked and what the blank line means.
+KF11_ASKED = ("- Reviewer: read the table and the diff, then say yes or no. The answer is recorded here by "
+              "`python3 .agents/bin/session land --kf11-verdict yes --kf11-reviewer NAME` (or `no`, which stops the land).")
+KF11_NOBODY_ASKED = ("- Reviewer: nobody is asked. This repository takes KF-11 as advice, so this land goes through "
+                     "without a person reading it, and the blank line below is the record of that. To have a person "
+                     "read a change like this before it lands, land with `python3 .agents/bin/session land --no-merge` "
+                     "and record their answer with `--kf11-verdict yes|no --kf11-reviewer NAME`.")
+# The automated review (kit 53). Brien ruled on 2026-12-24 what counts as KF-11's review when an agent lands: the
+# automated land review reads the prose and data too, its result is written into the block as the review, and a
+# person is asked only when it finds something important (SIG-KF11-ADVISORY-BLOCKS-READ-AS-REVIEWS-OWED-2026-12-23
+# in org-design-tooling: the land review skipped document-only changes, which are what KF-11 is about, and a person
+# cannot read diffs at agent volume). So on a land over the threshold with no verdict and no --no-merge, when the
+# land holds content, kf11_check writes a request file (the land's content files, and where the answer goes) and
+# names it to the pre-land commands in SESSION_KF11_REQUEST. The repository's land review answers with one JSON
+# object: outcome (ok, reused, skipped, error), content_read, content_important (the numbers of its important
+# findings about the content) and report. After the pre-land commands, kf11_settle reads the answer and rewrites
+# the block: a full read with no content finding is the review and the land goes on with nobody else asked; a
+# content finding leaves the pull request open for a person, who answers with the verdict flags; anything else (no
+# answer, a review that failed or was skipped, a partial read) is written as no review, never as one, and the land
+# goes on as advice or is refused under enforcement, as before. Only numbers, a report path and the kit's own
+# sentences are written: a finding's words can name people, so they stay in the report, outside the repository.
+KF11_REQUEST_ENV = "SESSION_KF11_REQUEST"
+KF11_REVIEW_LINE = re.compile(r"^- Automated review: (.*?)\s*$", re.M)
+KF11_REVIEW_PENDING = "not recorded yet. A land that stops before the review answers leaves this line as it is."
+KF11_REVIEW_EMPTY = ("none needed. This land holds no content files, so there is nothing here for the review to read. "
+                     "The count is over the threshold because of earlier lands.")
+KF11_AUTO_PENDING = ("- Reviewer: the automated land review. It is asked to read this change, prose and data included, "
+                     "and its result is the next line. A person is asked only when it finds something important in "
+                     "the content.")
+KF11_AUTO_CLEAN = ("- Reviewer: the automated land review, and for rule KF-11 nobody else is asked. It read this change, "
+                   "prose and data included, and found nothing important in the content. The verdict line below stays "
+                   "blank: a person answers there only when one is asked.")
+KF11_AUTO_FOUND = ("- Reviewer: a person is asked. The automated land review found something important in this change's "
+                   "content, so the pull request is left open. Read the findings named on the next line, then answer "
+                   "with `python3 .agents/bin/session land --kf11-verdict yes --kf11-reviewer NAME` (or `no`, which "
+                   "stops the land).")
+# Each settled line ends with a mark of the content it was about: a short hash of the land's content files as they
+# stand at HEAD. A clean read counts only for the content it read. A finding stands until a person answers yes, or
+# the content changes and a full read of it comes back clean: a later read can fail, be skipped, or not raise the
+# finding again, and none of those is a reason to stop asking. Found by the land review of kit 53's first commit.
+KF11_STALE = " The content has changed since that read, and the automated review has not read it as it now stands."
+KF11_MARK = re.compile(r" Content mark `([0-9a-f]{12})`\.(?:" + re.escape(KF11_STALE) + r")?$")
+KF11_FOUND_LINE = re.compile(r"^(\d+) important finding\(s\) about the content")
+
+
+def _kf11_stale(line, same):
+    """A finding's line for content that is (same) or is no longer what its read saw: the sentence that says
+    the content moved on is there exactly when it has."""
+    base = line[:-len(KF11_STALE)] if line.endswith(KF11_STALE) else line
+    return base if same else base + KF11_STALE
+
+
+KF11 = {}  # this land's automated review: what kf11_check asked for, what kf11_settle needs, and a hold for cmd_land
+PRE_LAND_ENV = {}  # what this land adds to the environment of its pre-land commands
 LANDED_FROM = re.compile(r"Landed locally by session land from (\S+) \(")
 
 
@@ -2405,9 +2471,11 @@ def kf11_record(primary, agent, branch, files):
         pass
 
 
-def kf11_summary(top, pin, content, session_n, day_n, agent, verdict=None):
+def kf11_summary(top, pin, content, session_n, day_n, agent, verdict=None, asked=True, reviewer=None, review=None):
     """The per-file diff summary a reviewer reads, with the line that keeps the answer: the section land writes
-    into the handoff."""
+    into the handoff. `asked` is False when this land merges as advice with no verdict and touches no ask path:
+    the section then says nobody is asked (kit 52). `reviewer` replaces that line when the automated review is
+    the reviewer, and `review` is what the automated review found, on its own line (kit 53)."""
     rows, status = {}, {}
     for line in run(["git", "diff", "--numstat", "-z", "--no-renames", pin, "HEAD"], top, check=False).stdout.split("\0"):
         bits = line.split("\t")
@@ -2423,8 +2491,8 @@ def kf11_summary(top, pin, content, session_n, day_n, agent, verdict=None):
              f"- This land: {len(content)} content file(s). This session in all: {session_n}. "
              f"Today, by agent `{agent}` in this repository: {day_n}. Threshold: {KF11_THRESHOLD}.",
              f"- Base `{pin[:10]}`, head `{head}` (the head before the squash). The whole diff: `git diff {pin[:10]} {head}`.",
-             "- Reviewer: read the table and the diff, then say yes or no. The answer is recorded here by "
-             "`python3 .agents/bin/session land --kf11-verdict yes --kf11-reviewer NAME` (or `no`, which stops the land).",
+             reviewer or (KF11_ASKED if asked else KF11_NOBODY_ASKED),
+             *([f"- Automated review: {review}"] if review else []),
              f"- Reviewer verdict: {_kf11_verdict_text(verdict)}", "",
              "| File | Change | Added | Removed |", "|---|---|---|---|"]
     for p in content[:KF11_ROWS]:
@@ -2449,12 +2517,36 @@ def kf11_given_verdict(a):
             "at": dt.datetime.now().astimezone().isoformat(timespec="seconds")}
 
 
+def refused_disarm(top, branch):
+    """A change a person refused must not merge by itself: an earlier land of this branch may have left a pull
+    request open with auto-merge armed on it. Look it up and turn that off. With gh on the machine a list that
+    fails is said out loud, whatever the origin (gh also fails on an origin it does not know). Without gh the
+    note is printed only where the origin is on GitHub: with neither there is no pull request to ask about."""
+    note = ("note: this branch's pull requests could not be listed; if one is open with auto-merge armed, "
+            "turn it off on GitHub, or it merges by itself when its checks pass")
+    if not has_gh():
+        if gh_repo(top):
+            print(note)
+        return
+    was = run(["gh", "pr", "list", *gh_repo(top), "--head", branch, "--state", "open", "--json", "url",
+               "-q", ".[0].url // empty"], top, check=False)
+    if was.returncode == 0 and was.stdout.strip():
+        disarm_auto_merge(top, was.stdout.strip().splitlines()[-1])
+    elif was.returncode:
+        print(note)
+
+
 def kf11_check(a, top, primary, pin, task, branch, verdict=None):
     """Measure this land against KF-11. Over the threshold: print the advisory, write the review section (with the
-    reviewer's verdict, or the blank line that waits for it) into the handoff and commit it (a .agents/ path, so it
+    reviewer's verdict, or a blank line: one that waits for the answer on a review route, one that records nobody
+    was asked when the land merges as advice) into the handoff and commit it (a .agents/ path, so it
     adds nothing to the count). A verdict of no refuses the land; under enforcement every route but --no-merge is
-    refused unless the verdict is yes, which lands through a PR. Returns (agent, content files of this land,
+    refused unless the verdict is yes, which lands through a PR. With no verdict and no --no-merge the automated
+    review is asked (kit 53): the block says its result is not recorded yet, the request goes to the pre-land
+    commands, and kf11_settle decides the route once they have run. Returns (agent, content files of this land,
     the reason the land must take the PR route, or "")."""
+    KF11.clear()
+    PRE_LAND_ENV.pop(KF11_REQUEST_ENV, None)
     content, narrowed = kf11_classify(top, name_list(top, "--no-renames", pin, "HEAD"))
     agent = kf11_agent(task, branch)
     day_start = dt.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -2462,10 +2554,15 @@ def kf11_check(a, top, primary, pin, task, branch, verdict=None):
     session_n, day_n = len(mine | set(content)), len(today | set(content))
     EVENT["attrs"].update(kf11_files=len(content), kf11_session_files=session_n, kf11_day_files=day_n,
                           kf11_threshold=KF11_THRESHOLD, kf11_not_prose_files=narrowed)
-    if session_n <= KF11_THRESHOLD and day_n <= KF11_THRESHOLD:
+    rel = task.get("handoff") or f".agents/handoffs/{branch.replace('/', '-')}.md"
+    # A content finding that still stands keeps this land on the review path even when the counts are now under
+    # the threshold: taking a file out of the change is not an answer to the finding.
+    stood = kf11_standing(top, primary, branch, rel) if content else ""
+    if session_n <= KF11_THRESHOLD and day_n <= KF11_THRESHOLD and not stood:
         EVENT["attrs"]["kf11"] = "under"
         if verdict and verdict["verdict"] == "no":
             EVENT["attrs"].update(kf11="rejected", kf11_verdict="no", reason="kf11")
+            refused_disarm(top, branch)
             sys.exit("session: refused: the reviewer's verdict is no; nothing was pushed (this land is under the KF-11 "
                      "threshold, so there is no review block to record it in)")
         if verdict:
@@ -2475,15 +2572,38 @@ def kf11_check(a, top, primary, pin, task, branch, verdict=None):
     enforce = (os.environ.get("SESSION_KF11_ENFORCE", "").strip() == "1"
                or (isinstance(pol.get("kf11"), dict) and pol["kf11"].get("enforce") is True))
     over = [x for x, n in (("this session", session_n), (f"today's lands by {agent}", day_n)) if n > KF11_THRESHOLD]
-    rel = task.get("handoff") or f".agents/handoffs/{branch.replace('/', '-')}.md"
-    recorded = None
+    # kit 52: who the block speaks to. A person is asked under enforcement, when a verdict was passed, on --no-merge,
+    # and when the change touches an ask path: that PR is left open for a human, and under --local it still is when
+    # the push is refused. Otherwise this land merges and nobody answers the block. The handoff is in the list
+    # because this function changes it, so `land` sees it among the changed paths too.
+    asked = bool(enforce or verdict or a.no_merge
+                 or ask_hits(name_list(top, "--no-renames", f"{pin}...HEAD") + [rel], pol))
+    auto = not verdict and not a.no_merge  # kit 53: no person's answer and no review route, so the review is asked
+    recorded, mark, held, same = None, "", None, False
     try:
         h = top / rel
         old = h.read_text() if h.is_file() else f"# Agent handoff: {branch}\n"
-        cut = re.compile(re.escape(KF11_START) + r".*?" + re.escape(KF11_END) + r"\n?", re.S)
-        h.parent.mkdir(parents=True, exist_ok=True)
-        h.write_text(cut.sub("", old).rstrip("\n") + "\n\n"
-                     + kf11_summary(top, pin, content, session_n, day_n, agent, verdict))
+        mark = kf11_content_mark(top, content) if content else ""
+        m = KF11_REVIEW_LINE.search(old[max(old.find(KF11_START), 0):])
+        prev = m.group(1) if m else ""
+        if stood and not KF11_FOUND_LINE.match(prev):
+            prev = stood  # the block lost its line (a handoff rewritten without it): this clone's ledger kept it
+        pm = KF11_MARK.search(prev)
+        same = bool(mark and pm and pm.group(1) == mark)  # the earlier line was about this same content
+        found = bool(KF11_FOUND_LINE.match(prev))
+        # a yes already in the block is a person's answer to that finding: this land is new work, read afresh
+        answered = (kf11_read_verdict(old) or {}).get("verdict") == "yes"
+        if auto and found and content and not answered:  # it stays until kf11_settle has a reason to lift it
+            held = prev
+            reviewer, review = KF11_AUTO_FOUND, prev
+        elif auto:
+            reviewer, review = (KF11_AUTO_PENDING, KF11_REVIEW_PENDING) if content else (None, KF11_REVIEW_EMPTY)
+        elif found:  # a person answers: an earlier finding stays beside the answer, and says when the content moved on
+            reviewer, review = None, _kf11_stale(prev, same)
+        else:  # a clean read stays beside the answer only when it was of this same content
+            reviewer, review = None, (prev if same else None)
+        kf11_write_block(top, rel, branch, kf11_summary(top, pin, content, session_n, day_n, agent, verdict,
+                                                        asked=asked, reviewer=reviewer, review=review))
         git(top, "add", "--", rel)
         if git(top, "status", "--porcelain", "--untracked-files=no", env=READ_ONLY):
             msg = "session: KF-11 review summary" + (f" (verdict {verdict['verdict']})" if verdict else "")
@@ -2499,16 +2619,21 @@ def kf11_check(a, top, primary, pin, task, branch, verdict=None):
         where = f"The review summary could not be written ({type(e).__name__})"
     said = (recorded or {}).get("verdict") or (verdict or {}).get("verdict")
     EVENT["attrs"]["kf11_verdict"] = said or "blank"
-    print(f"\nKF-11 ADVISORY: content changes over {KF11_THRESHOLD} files ({', '.join(over)}): this land {len(content)}, "
+    what = (f"content changes over {KF11_THRESHOLD} files ({', '.join(over)})" if over else
+            f"this change is now under the {KF11_THRESHOLD}-file threshold, and an earlier automated review's "
+            "finding about its content still stands")
+    print(f"\nKF-11 ADVISORY: {what}: this land {len(content)}, "
           f"this session {session_n}, today by {agent} {day_n}.\n"
           f"KF-11 says a change this size lands only as a reviewed diff (rule: {KF11_RULE}, under the Workspaces root).\n"
           f"{where}. To land it for review: `python3 .agents/bin/session land --no-merge` opens a PR and leaves it "
           "for a human; their answer is recorded with `--kf11-verdict yes|no --kf11-reviewer NAME`.")
     if said == "no":
         EVENT["attrs"].update(kf11="rejected", reason="kf11")
+        refused_disarm(top, branch)
         sys.exit(f"session: refused: the reviewer's verdict is no ({_kf11_verdict_text(verdict)}), recorded in {rel} "
                  "and committed on this branch; nothing was pushed")
     if said == "yes":
+        kf11_hold_write(primary, branch, "")  # a person's yes answers a finding that stood
         # the PR the review was read on (a branch pushed by an earlier --no-merge land) is the one that merges
         on_origin = bool(git(top, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}", check=False))
         why = ("KF-11 enforcement: a reviewed change lands as a pull request" if enforce else
@@ -2516,15 +2641,316 @@ def kf11_check(a, top, primary, pin, task, branch, verdict=None):
         print(f"KF-11 reviewer verdict: {_kf11_verdict_text(verdict)}" + (f". {why}." if why else "") + "\n")
         EVENT["attrs"]["kf11"] = "approved"
         return agent, content, why
-    if enforce and not a.no_merge:
+    if a.no_merge:
+        EVENT["attrs"]["kf11"] = "reviewed_pr"
+        return agent, content, ""
+    # kit 53: the automated review is asked, and kf11_settle decides the route after the pre-land commands
+    EVENT["attrs"].update(kf11="advisory", kf11_review="pending" if content else "empty")
+    KF11.update(top=top, pin=pin, content=content, session_n=session_n, day_n=day_n, agent=agent, rel=rel,
+                branch=branch, enforce=enforce, asked=asked, provider=task.get("provider", "claude"),
+                mark=mark, held=held, held_same=same, primary=primary)
+    if content:
+        try:
+            d = Path(git(primary, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            req, res = (d / f"session-kf11-re{x}-{os.getpid()}.json" for x in ("quest", "sult"))
+            res.unlink(missing_ok=True)
+            req.write_text(json.dumps({"content": content, "result": str(res)}) + "\n")
+            KF11.update(request=req, result=res)
+            PRE_LAND_ENV[KF11_REQUEST_ENV] = str(req)
+            import atexit
+            atexit.register(kf11_forget, req, res)  # a land that stops in a pre-land command leaves nothing behind
+            print("KF-11: the automated land review is asked to read this change, prose and data included; its "
+                  "result is written into the handoff as the review.\n")
+        except Exception as e:  # no request: the settle writes that no review ran
+            KF11["no_request"] = type(e).__name__
+    return agent, content, ""
+
+
+def kf11_hold_write(primary, branch, line):
+    """This clone's note of a content finding that stands for a branch (its `- Automated review:` line), or of
+    its lifting (an empty line). It goes in the ledger in the common git dir, which no commit carries and no
+    handoff edit reaches. Fail-open."""
+    try:
+        if not line and not kf11_hold_read(primary, branch):
+            return  # nothing stands, so there is nothing to lift
+        with open(kf11_ledger(primary), "a") as f:
+            f.write(json.dumps({"kf11_hold": "found" if line else "lifted", "branch": branch, "line": line,
+                                "at": dt.datetime.now().astimezone().isoformat(timespec="seconds")}) + "\n")
+    except Exception:
+        pass
+
+
+def kf11_hold_read(primary, branch):
+    """The line of the finding this clone's ledger says still stands for the branch, or ""."""
+    line = ""
+    try:
+        led = kf11_ledger(primary)
+        for raw in led.read_text().splitlines() if led.is_file() else []:
+            try:
+                e = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(e, dict) and e.get("branch") == branch and e.get("kf11_hold") in ("found", "lifted"):
+                line = e.get("line") if e["kf11_hold"] == "found" and isinstance(e.get("line"), str) else ""
+    except Exception:
+        return ""
+    return line if KF11_FOUND_LINE.match(line or "") else ""
+
+
+def kf11_standing(top, primary, branch, rel):
+    """The `- Automated review:` line of a content finding that still stands for this branch, or "". Read from
+    the handoff's block, which travels with the branch, and failing that from this clone's ledger, which keeps
+    it when a handoff is rewritten without its block. A yes in the block is the person's answer and lifts it."""
+    try:
+        h = top / rel
+        text = h.read_text() if h.is_file() else ""
+        m = KF11_REVIEW_LINE.search(text[max(text.find(KF11_START), 0):])
+        if (kf11_read_verdict(text) or {}).get("verdict") == "yes":
+            return ""
+        if m and KF11_FOUND_LINE.match(m.group(1)):
+            return m.group(1)
+        return kf11_hold_read(primary, branch)
+    except Exception:
+        return ""
+
+
+def kf11_content_mark(top, content):
+    """A short hash of what the land's content files hold at HEAD: each path with its blob, a deleted file as a
+    dash. The handoff is no content file, so what the kit writes there never moves the mark; a rebase that leaves
+    the files as they were does not either."""
+    import hashlib
+    want, blobs = set(content), {}
+    for rec in run(["git", "ls-tree", "-r", "-z", "HEAD"], top).stdout.split("\0"):
+        meta, tab, path = rec.partition("\t")
+        if tab and path in want:
+            blobs[path] = meta.split()[2]
+    h = hashlib.sha256()
+    for p in sorted(want):
+        h.update(f"{p}\0{blobs.get(p, '-')}\n".encode("utf-8", "surrogateescape"))
+    return h.hexdigest()[:12]
+
+
+def kf11_found_review(facts, mark):
+    """The `- Automated review:` text for an answer with important findings about the content."""
+    numbers = facts["numbers"]
+    shown = ", ".join(map(str, numbers[:40])) + (" and more" if len(numbers) > 40 else "")
+    report = f"report `{facts['report']}`" if facts.get("report") else "its report (not named in the answer)"
+    return (f"{len(numbers)} important finding(s) about the content: number(s) {shown} in {report}. The words of "
+            "each finding are in the report, on the machine that ran the land, and are not copied here."
+            + (f" Content mark `{mark}`." if mark else ""))
+
+
+def kf11_commit_block(top, rel, branch, provider, block, msg="session: KF-11 automated review"):
+    kf11_write_block(top, rel, branch, block)
+    git(top, "add", "--", rel)
+    if git(top, "status", "--porcelain", "--untracked-files=no", env=READ_ONLY):
+        if pushed(top):
+            commit(top, provider, "-q", "-m", msg)
+        else:
+            commit(top, provider, "-q", "--amend", "--no-edit")
+
+
+def kf11_keep_found():
+    """A pre-land command stopped this land (the land review's own verdict gate does, on the very finding it
+    met). If the answer it left names important findings about the content, write them into the block now: the
+    next land then holds for a person even when its own read fails or is skipped. Never raises."""
+    try:
+        st = dict(KF11)
+        if not st.get("request"):
+            return
+        state, facts, _ = kf11_answer(st)
+        if state != "found":
+            return
+        line = kf11_found_review(facts, st.get("mark") or "")
+        kf11_hold_write(st.get("primary"), st["branch"], line)
+        kf11_commit_block(st["top"], st["rel"], st["branch"], st["provider"], kf11_summary(
+            st["top"], st["pin"], st["content"], st["session_n"], st["day_n"], st["agent"], None, asked=st["asked"],
+            reviewer=KF11_AUTO_FOUND, review=line))
+        print(f"KF-11: the automated land review found {len(facts['numbers'])} important finding(s) about the "
+              f"content; that is written into {st['rel']}, and a person is asked when this change next lands.")
+    except (Exception, SystemExit):  # the record never changes how a stopped land stops
+        pass
+
+
+def disarm_auto_merge(top, url):
+    """A pull request left open for a person must not merge by itself: an earlier land of this branch may have
+    armed auto-merge on it (a base with required checks). Turn it off, and say which way it went. A view that
+    fails is read as unknown, never as off: the switch is tried anyway."""
+    view = run(["gh", "pr", "view", url, *gh_repo(top), "--json", "state,autoMergeRequest,mergeCommit", "-q",
+                "[.state, (.autoMergeRequest != null), (.mergeCommit.oid // \"\")] | @tsv"], top, check=False)
+    armed = (view.stdout.strip().split("\t") + ["", ""])[1] if view.returncode == 0 else ""
+    if armed == "false":
+        return
+    off = run(["gh", "pr", "merge", url, *gh_repo(top), "--disable-auto"], top, check=False)
+    if off.returncode == 0:
+        print("Auto-merge, armed by an earlier land, was turned off: this pull request waits for a person."
+              if armed == "true" else
+              "Auto-merge was turned off on this pull request (whether it was armed could not be read): it waits "
+              "for a person.")
+    elif armed == "true":
+        print("note: auto-merge is armed on this pull request and could not be turned off; turn it off on GitHub, "
+              "or it merges by itself when its checks pass")
+    else:
+        print("note: whether auto-merge is armed on this pull request could not be read, and turning it off did "
+              "not succeed; check it on GitHub, or it may merge by itself when its checks pass")
+
+
+def kf11_write_block(top, rel, branch, block):
+    """Put the KF-11 section into the handoff, in place of the one that is there."""
+    h = top / rel
+    old = h.read_text() if h.is_file() else f"# Agent handoff: {branch}\n"
+    cut = re.compile(re.escape(KF11_START) + r".*?" + re.escape(KF11_END) + r"\n?", re.S)
+    h.parent.mkdir(parents=True, exist_ok=True)
+    h.write_text(cut.sub("", old).rstrip("\n") + "\n\n" + block)
+
+
+def kf11_forget(*paths):
+    for p in paths:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _kf11_plain(s, limit=160):
+    """One line of plain ASCII from a pre-land command's answer, fit for a committed file: no account folder
+    (the portability check reads the handoff), no markup, nothing outside printable ASCII."""
+    s = " ".join(str(s).split()).replace(str(Path.home()), "~")
+    s = re.sub(r"/(?:Users|home)/[^/\s]+", "~", s)
+    return "".join(c for c in s if 32 <= ord(c) < 127 and c not in "`|<>")[:limit]
+
+
+def kf11_answer(st):
+    """What the automated review said about this land: (state, facts, reason). clean: it read the content in
+    full and has no important finding about it. found: it has, and facts["numbers"] are the findings. none: no
+    full read, with the reason. empty: this land holds no content. Anything unreadable or out of form is none:
+    the answer can be written as no review, never as a review that did not happen."""
+    if not st["content"]:
+        return "empty", {}, ""
+    if not st.get("request"):
+        return "none", {}, "the request to the land review could not be written"
+    try:
+        raw = st["result"].read_text() if st["result"].is_file() else None
+    except OSError:
+        raw = ""
+    if raw is None:
+        return "none", {}, ("no pre-land check answered: this repository declares no land review, or it was "
+                            "turned off")
+    try:
+        ans = json.loads(raw)
+    except ValueError:
+        ans = None
+    if not isinstance(ans, dict):
+        return "none", {}, "the answer could not be read"
+    head, now = ans.get("head"), git(st["top"], "rev-parse", "HEAD", check=False)
+    if isinstance(head, str) and head and head != "nohead" and not now.startswith(head):
+        return "none", {}, "the answer was for another commit"
+    report = _kf11_plain(ans.get("report") or "", 200)
+    facts = {"report": report if re.fullmatch(r"[A-Za-z0-9_.~/-]+", report) else "",
+             "important": ans.get("important") if type(ans.get("important")) is int else 0}
+    listed = ans.get("content_important")
+    numbers = sorted({n for n in listed if type(n) is int and 0 < n < 10000}) if isinstance(listed, list) else []
+    if numbers:
+        return "found", dict(facts, numbers=numbers), ""
+    outcome = ans.get("outcome")
+    if outcome in ("ok", "reused") and ans.get("content_read") is True and listed == []:
+        return "clean", facts, ""
+    if outcome == "error":
+        return "none", facts, "the land review could not run"
+    if outcome == "skipped":
+        return "none", facts, "the land review was skipped"
+    if outcome in ("ok", "reused") and ans.get("content_read") is False and listed == []:
+        why = _kf11_plain(ans.get("why") or "")
+        return "none", facts, "the land review did not read the content in full" + (f": {why}" if why else "")
+    return "none", facts, "the answer was not in the expected form"
+
+
+def kf11_settle(kf):
+    """After the pre-land commands: read the automated review's answer, write it into the block and decide the
+    route (kit 53). Takes and returns kf11_check's (agent, content, pr reason). A full read with nothing
+    important about the content is the review: the land goes on, through a pull request under enforcement. A
+    content finding leaves the pull request open for a person (KF11["hold"]), and so does an earlier finding:
+    it stands until a person answers yes, or the content changes and a full read of it comes back clean. No full
+    read is written as no review: the land goes on as advice, or is refused under enforcement, as before kit 53."""
+    if not KF11:
+        return kf
+    agent, content, why_pr = kf
+    st = dict(KF11)
+    state, facts, reason = kf11_answer(st)
+    kf11_forget(*(st[k] for k in ("request", "result") if st.get(k)))
+    PRE_LAND_ENV.pop(KF11_REQUEST_ENV, None)
+    report = f"report `{facts['report']}`" if facts.get("report") else "its report (not named in the answer)"
+    n = len(facts.get("numbers", []))
+    held, held_same, mark = st.get("held"), st.get("held_same"), st.get("mark") or ""
+    tail = f" Content mark `{mark}`." if mark else ""
+    if held and state != "found" and (held_same or state != "clean"):
+        # An earlier finding stands: the content is as it was, or no full read of the changed content came back
+        # clean. What this land's own read answered does not lift it.
+        state, n = "found_kept", int(KF11_FOUND_LINE.match(held).group(1))
+        reviewer = KF11_AUTO_FOUND
+        review = _kf11_stale(held, held_same)
+    elif state == "clean":
+        other = facts.get("important") or 0
+        reviewer = KF11_AUTO_CLEAN
+        review = (f"read, nothing important found in the content. {len(content)} content file(s); {report}."
+                  + (f" Its {other} important finding(s) about other files are judged at the land review's own gate."
+                     if other else "") + tail)
+    elif state == "found":
+        reviewer, review = KF11_AUTO_FOUND, kf11_found_review(facts, mark)
+    else:
+        reviewer = None  # nobody is asked, or on an ask path or under enforcement the person who is
+        review = KF11_REVIEW_EMPTY if state == "empty" else f"none. {reason}. No person and no reviewer read this change."
+    EVENT["attrs"].update(kf11_review=state, kf11_review_findings=n)
+    if state in ("found", "found_kept"):
+        kf11_hold_write(st.get("primary"), st["branch"], review)
+    elif held:  # a full read of the changed content came back clean: the earlier finding is lifted
+        kf11_hold_write(st.get("primary"), st["branch"], "")
+    top, rel = st["top"], st["rel"]
+    try:
+        kf11_commit_block(top, rel, st["branch"], st["provider"], kf11_summary(
+            top, st["pin"], content, st["session_n"], st["day_n"], agent, None, asked=st["asked"],
+            reviewer=reviewer, review=review))
+        where = f"written into {rel}"
+    except SystemExit:
+        raise
+    except Exception as e:  # the record never fails a land it could not write
+        where = f"not written into {rel} ({type(e).__name__})"
+    if state == "clean":
+        print(f"KF-11: the automated land review read this change ({len(content)} content file(s)) and found nothing "
+              f"important in the content. Its result is {where} as the review; nobody else is asked.\n")
+        if st["enforce"]:
+            EVENT["attrs"]["kf11"] = "reviewed"
+            return agent, content, why_pr or "KF-11 enforcement: a reviewed change lands as a pull request"
+        return kf
+    answer_with = ("a person reads them and answers with `python3 .agents/bin/session land --kf11-verdict yes|no "
+                   "--kf11-reviewer NAME`")
+    if state == "found_kept":
+        EVENT["attrs"]["kf11"] = "reviewed_pr"
+        about = ("about this same content, which has not changed since" if held_same else
+                 "about this change's content; the content has changed since, and no full read of it has come "
+                 "back clean")
+        KF11["hold"] = (f"an earlier automated review found {n} important finding(s) {about} (the `- Automated "
+                        f"review:` line in {rel} names them); {answer_with}")
+        print(f"KF-11: an earlier automated review found {n} important finding(s) {about}. A person is asked: the "
+              "pull request is left open, whatever this land's own read answered.\n")
+        return agent, content, f"KF-11: the automated review found {n} important finding(s) about the content"
+    if state == "found":
+        EVENT["attrs"]["kf11"] = "reviewed_pr"
+        KF11["hold"] = (f"the automated review found {n} important finding(s) about the content (number(s) "
+                        f"{', '.join(map(str, facts['numbers'][:40]))} in {report.replace('`', '')}); {answer_with}")
+        print(f"KF-11: the automated land review found {n} important finding(s) about the content. A person is asked: "
+              f"the pull request is left open. The result is {where}.\n")
+        return agent, content, f"KF-11: the automated review found {n} important finding(s) about the content"
+    said = "" if state == "empty" else f"No automated review ran: {reason}. "
+    if st["enforce"]:
         EVENT["attrs"].update(kf11="refused", reason="kf11")
         sys.exit("session: refused under KF-11 enforcement (SESSION_KF11_ENFORCE=1, or kf11.enforce in "
-                 ".agents/repository-policy.json); nothing was pushed. Run `python3 .agents/bin/session land --no-merge` "
-                 "so a human reviews the diff, then land with `--kf11-verdict yes --kf11-reviewer NAME`")
-    EVENT["attrs"]["kf11"] = "reviewed_pr" if a.no_merge else "advisory"
-    if not a.no_merge:
-        print("KF-11 is advisory today, so this land goes on. SESSION_KF11_ENFORCE=1 turns it into a refusal.\n")
-    return agent, content, ""
+                 f".agents/repository-policy.json); nothing was pushed. {said}Run `python3 .agents/bin/session land "
+                 "--no-merge` so a human reviews the diff, then land with `--kf11-verdict yes --kf11-reviewer NAME`")
+    print("KF-11 is advisory today, so this land goes on. SESSION_KF11_ENFORCE=1 turns it into a refusal.\n" + said
+          + ("" if st["asked"] else "Nobody is asked to review it: a blank verdict on a land like this records that "
+                                    "no person read it.") + "\n")
+    return kf
 
 
 # The signal stub (kit 33). On 2026-10-31 a sweep found five products busy with commits and silent on signals;
@@ -2908,7 +3334,8 @@ def handoff_at_land(top, base, task, t, h):
 
 def land_gates(a, top, primary, pin, task_rec, branch, base, verdict, retry=False):
     """Every check a land runs on the tree it would push: the signal stub, KF-11, the repository audit, the
-    repository's own pre-land commands and the portability check. Returns kf11_check's (agent, content, pr reason).
+    repository's own pre-land commands, the automated review's answer (kit 53) and the portability check. Returns
+    kf11_check's (agent, content, pr reason), as kf11_settle leaves it.
 
     Kit 37 (V1, 31-session-kit-implicit-states.md U5): until kit 36 the retry after a push race (a sibling landed
     between this land's checks and its push) reran only the pre-land commands and the portability check, so a tree
@@ -2939,7 +3366,12 @@ def land_gates(a, top, primary, pin, task_rec, branch, base, verdict, retry=Fals
                 sys.exit("session: audit found errors after the rebase onto another session's landing; nothing was "
                          "pushed; fix them and land again")
             sys.exit("session: audit found errors; fix them and land again")
-    run_pre_land(top, gate)  # the tree that would land: this branch rebased onto origin/<base> (kit 18)
+    try:
+        run_pre_land(top, gate)  # the tree that would land: this branch rebased onto origin/<base> (kit 18)
+    except SystemExit:
+        kf11_keep_found()  # kit 53: a content finding met by a land that stops here is still written down
+        raise
+    kf = kf11_settle(kf)  # kit 53: what the automated review answered, before the portability check reads it
     if not portability_check(top):
         sys.exit("session: portability check failed" + (" after the rebase" if retry else
                  " (the check CI used to run on every push)") + "; fix it and land again")
@@ -3104,27 +3536,45 @@ def cmd_land(a):
     # makes --force-with-lease refuse the push
     run(["git", "fetch", "-q", "--prune", "origin"], top, check=False)
     head = git(top, "rev-parse", "HEAD")
+    hold = KF11.get("hold")  # kit 53: the automated review found something important in the content
+    disarmed = False
+    if hits or a.no_merge or hold:  # left for a person: auto-merge an earlier land armed goes off before the push
+        was = run(["gh", "pr", "list", *gh_repo(top), "--head", branch, "--base", base, "--state", "open",
+                   "--json", "url", "-q", ".[0].url // empty"], top, check=False)
+        if was.returncode == 0 and was.stdout.strip():
+            disarm_auto_merge(top, was.stdout.strip().splitlines()[-1])
+            disarmed = True
     branch_push = run(["git", "push", "-q", "--force-with-lease", "-u", "origin", branch], top)
     print_path_class_lines(branch_push.stderr)
     # an open PR only: `gh pr view <branch>` also returns the branch's merged PR from an earlier land
     pr = run(["gh", "pr", "list", *gh_repo(top), "--head", branch, "--base", base, "--state", "open",
               "--json", "url", "-q", ".[0].url // empty"], top, check=False)
+    body, kf_block = "Session branch landed under .agents/SESSIONS.md.\n\nChanged: " + ", ".join(f"`{c}`" for c in changed[:30]), False
+    if t:
+        h = top / json.loads(t.read_text()).get("handoff", "")
+        if h.is_file():
+            text = h.read_text()
+            i = text.find(KF11_START)  # a KF-11 review section always reaches the PR description whole
+            body, kf_block = (text[:6000] if i < 0 else (text[:min(i, 3000)].rstrip() + "\n\n" + text[i:])[:60000]), i >= 0
     if pr.returncode or not pr.stdout.strip():
         subjects = git(top, "log", "--reverse", "--format=%s", f"origin/{base}..HEAD").splitlines()
         title = a.title or next((x for x in subjects if not x.startswith("session: close")), branch)
-        body = "Session branch landed under .agents/SESSIONS.md.\n\nChanged: " + ", ".join(f"`{c}`" for c in changed[:30])
-        if t:
-            h = top / json.loads(t.read_text()).get("handoff", "")
-            if h.is_file():
-                text = h.read_text()
-                i = text.find(KF11_START)  # a KF-11 review section always reaches the PR description whole
-                body = text[:6000] if i < 0 else (text[:min(i, 3000)].rstrip() + "\n\n" + text[i:])[:60000]
         pr = run(["gh", "pr", "create", *gh_repo(top), "--head", branch, "--base", base, "--title", title, "--body", body + FOOTER], top)
+    elif kf_block:
+        # kit 53: a pull request an earlier land opened shows the block as it is now. A person asked about a
+        # finding must not open a description that still says an earlier read of other content was clean.
+        was = pr.stdout.strip().splitlines()[-1]
+        if run(["gh", "pr", "edit", was, *gh_repo(top), "--body", body + FOOTER], top, check=False).returncode:
+            print("note: this pull request's description could not be rewritten from the handoff; its KF-11 section "
+                  "may be an earlier one. The handoff on the branch has the current section.")
     url = pr.stdout.strip().splitlines()[-1]
     print(f"PR: {url}")
     kf11_record(primary, kf_agent, branch, kf_content)
-    if hits or a.no_merge:
-        print("Left open for a human" + (f": touches ask paths {sorted(set(hits))[:8]}" if hits else ""))
+    if hits or a.no_merge or hold:
+        print("Left open for a human" + (f": touches ask paths {sorted(set(hits))[:8]}" if hits else "")
+              + (f"\nKF-11: {hold}" if hold else ""))
+        if not disarmed:  # the look before the push found no pull request, or could not look
+            disarm_auto_merge(top, url)
         return 0
     m = run(["gh", "pr", "merge", url, *gh_repo(top), "--squash", "--delete-branch", "--auto"], top, check=False)
     if m.returncode:
@@ -3434,6 +3884,7 @@ def cmd_retire(a):
     EVENT["attrs"].update(action=rec["action"], snapshot_files=len(rec.get("snapshot") or []),
                           archived=bool(rec.get("archived")), route=rec.get("route", ""),
                           origin_visibility=rec.get("origin_visibility", ""), tag_remote=rec.get("tag_remote", ""),
+                          tag_kept_local=rec.get("tag_kept_local", ""),
                           freed_mb=rec.get("freed_mb") or 0, dry_run=bool(a.dry_run))
     if rec["action"] == "would-retire":
         print(f"would retire {wt}: {rec['reason']}; nothing changed (dry run)")
@@ -3444,7 +3895,12 @@ def cmd_retire(a):
         print(f"session: retire {rec['action']}: {rec['reason']}\nNothing was removed; {wt} is as it was"
               + (" apart from what the message names" if rec["action"] == "error" else ""), file=sys.stderr)
         return 1
+    big = ", ".join(f"{p} at {mb} MB" for p, mb in rec.get("too_large_files") or [])
     where = ("tag kept LOCAL (origin is archived); ledger row in the Workspaces root" if rec.get("archived")
+             else ((f"tag kept LOCAL: GitHub refuses {big}, over the 100 MB limit; " if big else
+                    "tag kept LOCAL: GitHub refuses a file over the 100 MB limit; ") + "ledger row in the Workspaces root"
+                   + (", already there from an earlier run" if rec.get("route") == "already-recorded" else ""))
+             if rec.get("tag_kept_local")
              else (f"origin is {rec.get('origin_visibility')}, so the tag is "
                    + ("on the private backup remote" if rec.get("remote_durable") else
                       "kept LOCAL, on this machine only (not remotely durable)")
