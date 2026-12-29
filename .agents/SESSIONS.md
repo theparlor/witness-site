@@ -813,3 +813,8 @@ print the command to run instead. The kit's own git pre-commit hook (kit 28, abo
 commit-time backstop for every clone: it admits both valid places and refuses the primary. A repo
 may add a pre-commit of its own beside it (one engagement repo's checks ownership); a config hook
 runs beside it, never instead of it.
+
+Where a repository has `.agents/claude-hooks/` (kit 54), it also carries copies of the rules' blocking Claude Code
+hooks, registered in `.claude/settings.json`, so a session in a plain clone meets them too. They stay silent where the
+home settings already register the same hook. To turn them off, set `CARRIED_HOOKS=off` or put a file named `OFF` in
+that folder. The copies are managed: a kit update overwrites them.
