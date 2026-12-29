@@ -1,0 +1,66 @@
+{
+  "_meta": {
+    "what": "The one glyph table for the no-dash-glyph rule (root CLAUDE.md rule 8, WS-DDR-160; list-marker carve-out WS-DDR-121). Every enforcer reads this file at run time; none keeps a copy in its code.",
+    "loader": "hooks/hook_data.py glyph_table(); a missing or malformed table raises DataUnavailable and each enforcer fails closed with a message naming this file",
+    "format": "Every glyph is written as a JSON \\u escape, never literally, so this file carries none of them. banned keeps its order: block messages name glyphs in this order.",
+    "egress_ranges_why": "A client-bound file is held to the wider rule: every dash variant from figure dash to horizontal bar, the whole arrow block and the ellipsis. Each pair is an inclusive first and last code point.",
+    "tests": "hooks/tests/test_one_home_data.py (shape, escapes, and that no enforcer carries a literal table); hooks/tests/test_file_glyph_lint.py (the lint and the Stop hook read the same table)"
+  },
+  "banned": [
+    {
+      "glyph": "\u2014",
+      "name": "em-dash"
+    },
+    {
+      "glyph": "\u2013",
+      "name": "en-dash"
+    },
+    {
+      "glyph": "\u2015",
+      "name": "horizontal-bar"
+    },
+    {
+      "glyph": "\u2192",
+      "name": "right-arrow"
+    },
+    {
+      "glyph": "\u2190",
+      "name": "left-arrow"
+    },
+    {
+      "glyph": "\u2194",
+      "name": "both-arrow"
+    },
+    {
+      "glyph": "\u21d2",
+      "name": "double-arrow"
+    },
+    {
+      "glyph": "\u2026",
+      "name": "ellipsis"
+    }
+  ],
+  "bullet_exempt": [
+    "\u2192",
+    "\u2190",
+    "\u2194",
+    "\u21d2",
+    "\u2022",
+    "\u25aa",
+    "\u2023"
+  ],
+  "egress_ranges": [
+    [
+      "\u2012",
+      "\u2015"
+    ],
+    [
+      "\u2190",
+      "\u21ff"
+    ],
+    [
+      "\u2026",
+      "\u2026"
+    ]
+  ]
+}

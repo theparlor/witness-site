@@ -1,0 +1,40 @@
+#!/bin/sh
+# run <hook-name>: start one carried Claude Code hook (session kits 54 and 55, org-design-tooling/repo-kit).
+#
+# The hooks beside this file are copies of the blocking hooks Brien's own machines register in their home
+# settings. A machine without those settings (a cloud session, a plain clone) gets them from here.
+# Hooks are found in the folder this file sits in, so the same file works from a repo's
+# .agents/claude-hooks/ and from a plugin's folder.
+#
+# Order: the kill switch (a file named OFF beside this one, or CARRIED_HOOKS=off in the environment) wins;
+# then, where the home settings already register the hook, silence, so nothing fires twice; else the hook
+# runs with stdin, output and exit code untouched. A Cowork session (CLAUDE_CODE_ENTRYPOINT=local-agent)
+# never runs the home settings' hooks, so there the home check is skipped.
+# Anything missing here exits 0: this file never breaks a session.
+# Witness: a hook reports its blocks through the helpers beside it to the Witness checkout on this machine
+# (~/Workspaces/Core/products/witness, or WITNESS_ROOT), through emit_quiet.py. Where there is none, nothing is recorded.
+# Managed: overwritten on kit update.
+[ "${CARRIED_HOOKS:-}" = "off" ] && exit 0
+name="${1:-}"
+case "$name" in ""|*/*) exit 0 ;; esac
+case "$0" in */*) here="${0%/*}" ;; *) here="." ;; esac
+here="$(CDPATH= cd -- "$here" 2>/dev/null && pwd)" || exit 0
+[ -e "$here/OFF" ] && exit 0
+if [ "${CLAUDE_CODE_ENTRYPOINT:-}" != "local-agent" ] && [ -n "${HOME:-}" ] && [ -f "$HOME/.claude/settings.json" ]; then
+  grep -qF "/$name.sh" "$HOME/.claude/settings.json" 2>/dev/null && exit 0
+fi
+[ -x "$here/$name.sh" ] || exit 0
+command -v python3 >/dev/null 2>&1 || exit 0
+# The hooks import helpers beside them; no __pycache__ may appear in the repo.
+PYTHONDONTWRITEBYTECODE=1
+export PYTHONDONTWRITEBYTECODE
+# Two hooks look for their Witness helper by this name, not beside themselves.
+HOOK_WITNESS_DIR="${HOOK_WITNESS_DIR:-$here}"
+export HOOK_WITNESS_DIR
+emit="${WITNESS_EMIT:-${WITNESS_ROOT:-${HOME:-}/Workspaces/Core/products/witness}/src/emit.py}"
+if [ -f "$emit" ] && [ -f "$here/emit_quiet.py" ]; then
+  CARRIED_WITNESS_EMIT="$emit"
+  WITNESS_EMIT="$here/emit_quiet.py"
+  export CARRIED_WITNESS_EMIT WITNESS_EMIT
+fi
+exec "$here/$name.sh"
