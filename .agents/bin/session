@@ -82,6 +82,10 @@ each blob rounded up to a 4 KiB block; otherwise it is refused with exit 75, not
 start it once a running lane has landed and `finish` freed its checkout. SESSION_ALLOW_LOW_DISK never admits one. The
 room between the batch line and the floor is kept for the worktrees that land work. `capacity --lanes N` says how many
 of N lanes fit now (exit 0 when all do, 75 when some must queue; read-only).
+Kit 56: a land killed after it wrote or staged its own close and before it committed it no longer blocks every later
+land. When the only tracked changes are this session's own task record and handoff, reading exactly as an interrupted
+close leaves them, `land` finishes that close and goes on (stopped_close); any other tracked change is refused as before.
+`start` counts the other worktrees from one `git worktree list` instead of running git in each of them.
 Kit 48: a repository that sets "worktree_clone": true in .agents/repository-policy.json has `start` and `resume` fill
 each new worktree with clones of the primary checkout's unchanged files (clonefile(2) on APFS: the clone shares the
 original's disk blocks until either copy is written), then git proves every clone against the index and checks out the
@@ -1632,8 +1636,13 @@ def cmd_start(a):
         print(f"Adopted this worktree. Commit here (specific files), then run:\n  python3 .agents/bin/session land")
     else:
         print(f"Work only under {wt}. Commit there (specific files), then run:\n  python3 .agents/bin/session land")
-    print(f"Repos whose pre-commit checks ownership want: export AGENT_NAME={provider}")
-    others = [s for s in sessions(primary) if s["path"] != str(wt)]
+    print(f"Repos whose pre-commit checks ownership want: export AGENT_NAME={provider}", flush=True)
+    # kit 56: the start is finished here, and says so before anything else runs. The count comes from one `git worktree
+    # list`: sessions() runs status, diff and rev-list in every other worktree, and a caller's time limit killed a
+    # finished start inside that walk (2026-12-31).
+    others = [l for l in git(primary, "worktree", "list", "--porcelain", check=False, env=READ_ONLY).splitlines()
+              if l.startswith("worktree ") and os.path.isdir(l[9:])
+              and os.path.realpath(l[9:]) not in (os.path.realpath(primary), os.path.realpath(wt))]
     if others:
         print(f"\n{len(others)} other live session(s) on this repo; run `python3 .agents/bin/session status` to see them.")
 
@@ -2801,7 +2810,28 @@ def kf11_write_block(top, rel, branch, block):
     old = h.read_text() if h.is_file() else f"# Agent handoff: {branch}\n"
     cut = re.compile(re.escape(KF11_START) + r".*?" + re.escape(KF11_END) + r"\n?", re.S)
     h.parent.mkdir(parents=True, exist_ok=True)
+    try:  # kit 56: how stopped_close knows this block from one somebody edited; without it that land is refused
+        _kf11_written_file(top).write_text(_sha(block) + "\n")
+    except (OSError, SystemExit):
+        pass
     h.write_text(cut.sub("", old).rstrip("\n") + "\n\n" + block)
+
+
+def _sha(text):
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def _kf11_written_file(top):
+    return Path(git(top, "rev-parse", "--absolute-git-dir", env=READ_ONLY)) / "session-kf11-block.sha256"
+
+
+def _kf11_written(top):
+    """The hash of the KF-11 block the kit last wrote in this worktree, or ""."""
+    try:
+        return _kf11_written_file(top).read_text().strip()
+    except (OSError, SystemExit):
+        return ""
 
 
 def kf11_forget(*paths):
@@ -3332,6 +3362,81 @@ def handoff_at_land(top, base, task, t, h):
     return text if text != old else None
 
 
+# A close stopped before its commit (kit 56). cmd_land writes the record and the handoff, stages them, then commits;
+# land_refused and the KF-11 block do the same with the same two files. A land killed in between (a caller's time limit
+# on a loaded machine, 2026-12-30) left them changed, and every later land then stopped at "commit or set aside your
+# tracked changes first", though nothing but the kit had touched them. stopped_close() recognizes exactly that state.
+CLOSE_KEYS = {"status", "landed", "conflict_decision", "land_refused"}  # all a close or a refusal writes in the record
+
+
+def _head_text(top, rel):
+    """The file's text at HEAD, or None when HEAD does not hold it."""
+    r = subprocess.run(["git", "cat-file", "blob", f"HEAD:{rel}"], cwd=top, capture_output=True)
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def _handoff_as_closed(top, old, new, task):
+    """True when `new` differs from `old` only by what a close writes: the Status line (matching the record's), a blank
+    `Changed paths` or `Objective` filled by the kit, and the KF-11 block byte for byte as the kit last wrote it here
+    (kf11_write_block leaves its hash): the next land writes the whole block again, so a word typed into it, or a verdict,
+    would be lost."""
+    if (kf11_read_verdict(new) or {}).get("verdict") != (kf11_read_verdict(old) or {}).get("verdict"):
+        return False
+    block = re.compile(re.escape(KF11_START) + r".*?" + re.escape(KF11_END) + r"\n?", re.S)
+    was, now = (block.findall(x) for x in (old, new))
+    if was != now and not (len(now) == 1 and len(was) < 2 and _sha(now[0]) == _kf11_written(top)):
+        return False  # a block taken out, a second one, or one holding words the kit did not write
+    a, b = (block.sub("", x).rstrip().splitlines() for x in (old, new))
+    if len(a) != len(b):
+        return False
+    objective = " ".join(str(task.get("objective") or "").split())
+    for was, now in zip(a, b):
+        if was == now or (was.startswith("- Status: ") and now == f"- Status: {task.get('status')}"):
+            continue
+        if was.rstrip() == "- Changed paths:" and now.startswith("- Changed paths: `") and now.endswith(HANDOFF_FILLED_MARK):
+            continue
+        if objective and was.rstrip() == "- Objective:" and now == f"- Objective: {objective}":
+            continue
+        return False
+    return True
+
+
+def stopped_close(top, base):
+    """The paths of this session's own record and handoff when they are the only tracked changes and read exactly as an
+    interrupted close leaves them; else [] (the land refuses, as it always has). Reads only."""
+    changed = set(name_list(top, "--no-renames", "HEAD", check=False, env=READ_ONLY)) | set(
+        name_list(top, "--no-renames", "--cached", check=False, env=READ_ONLY))
+    branch = git(top, "branch", "--show-current", check=False, env=READ_ONLY)
+    t = my_task(top, f"origin/{base}")
+    if not (changed and branch and t and t.is_file()):
+        return []
+    try:
+        rel, task = str(t.relative_to(top)), json.loads(t.read_text())
+        own = {rel, str(task.get("handoff") or "")}
+        if task.get("branch") != branch or not changed <= own:
+            return []
+        if not ((task.get("status") == "complete" and task.get("landed"))
+                or (task.get("status") == "blocked" and isinstance(task.get("land_refused"), dict))):
+            return []
+        for path in changed:
+            if not (top / path).is_file():
+                return []
+            text, old = (top / path).read_text(), _head_text(top, path)
+            staged = subprocess.run(["git", "cat-file", "blob", f":{path}"], cwd=top, capture_output=True)
+            if staged.returncode == 0 and staged.stdout.decode("utf-8", "replace") not in (text, old):
+                return []  # the index holds a third version: someone staged it, and it is not the kit's to drop
+            if path == rel:
+                was = json.loads(old) if old is not None else {k: v for k, v in task.items() if k not in CLOSE_KEYS}
+                if {k: v for k, v in was.items() if k not in CLOSE_KEYS} != {
+                        k: v for k, v in task.items() if k not in CLOSE_KEYS}:
+                    return []
+            elif old is not None and not _handoff_as_closed(top, old, text, task):
+                return []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return sorted(changed)
+
+
 def land_gates(a, top, primary, pin, task_rec, branch, base, verdict, retry=False):
     """Every check a land runs on the tree it would push: the signal stub, KF-11, the repository audit, the
     repository's own pre-land commands, the automated review's answer (kit 53) and the portability check. Returns
@@ -3425,8 +3530,11 @@ def cmd_land(a):
     verdict = kf11_given_verdict(a)  # a malformed verdict refuses before anything changes (kit 34)
     os.environ[WIP_SWITCH] = "0"  # land's own commits (the close, a rebase's replays) push no backup ref
     base = default_branch(primary)
+    stopped = []
     if git(top, "status", "--porcelain", "--untracked-files=no", env=READ_ONLY):
-        sys.exit("session: commit or set aside your tracked changes first (never stash another session's work)")
+        stopped = stopped_close(top, base)  # kit 56: an earlier land's own close, killed before its commit
+        if not stopped:
+            sys.exit("session: commit or set aside your tracked changes first (never stash another session's work)")
     if os.path.exists(os.path.join(git(top, "rev-parse", "--git-dir"), "rebase-merge")):
         sys.exit("session: a rebase is in progress; resolve by meaning, `git add`, `git rebase --continue`, then land again")
     put_back(top)  # what a land stopped by a conflict kept aside, now that its rebase has finished
@@ -3436,7 +3544,10 @@ def cmd_land(a):
     if t:
         task = json.loads(t.read_text())
         decided = (getattr(a, "owners_decided", None) or "").strip()
-        if task.get("status") != "complete" or (decided and (task.get("conflict_decision") or {}).get("text") != decided):
+        if stopped:
+            EVENT["attrs"]["stopped_close"] = "finished"
+            print(f"An earlier land here stopped before it committed its own close ({', '.join(stopped)}); finishing it.")
+        if stopped or task.get("status") != "complete" or (decided and (task.get("conflict_decision") or {}).get("text") != decided):
             h = top / task.get("handoff", "")
             # kit 47: fill what the kit knows and name what is still blank; under enforcement this refuses here,
             # before the record or the handoff is written, so the worktree stays as the agent left it

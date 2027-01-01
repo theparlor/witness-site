@@ -563,12 +563,15 @@ so only in a log nobody reads. Four changes:
   ```
 
   The reaper reads the list from `origin/main`, so land the policy change first. A robot's worktree that
-  is unlanded (or holds uncommitted work), idle a day and superseded (a later run of the same prefix has
-  its own worktree, or a later run's task record is already on main) is retired by the reaper through the
-  same routine, with a ledger row. One that is not superseded is reported as stuck (next point).
+  is unlanded (or holds uncommitted work), idle a day and superseded (a later run of the same job
+  has landed: its task record is on main and says complete) is retired by the reaper through the
+  same routine, with a ledger row, and named in the session block for a week (kit 56), because its work is on
+  the tag and not on main. One that is not superseded is reported as stuck (next point), within half
+  a day and with the reason its last commit gives after "kept, not landed:" (kit 56), so a job that keeps work
+  it could not land should commit it with those words.
 - **Stuck worktrees are said out loud.** Every reaper run rewrites
   `<Workspaces>/.intent/observability/stuck-worktrees.json` with each worktree left unlanded or refused for
-  over 48 hours (a robot's after 24): where it is, its branch, how long idle, why, how many commits are on
+  over 48 hours (a scheduled run's after 12): where it is, its branch, how long idle, why, how many commits are on
   no origin branch, whether its backup ref is current, and the next command (`session land`, or
   `session retire` for leftover files on landed work). A Claude Code SessionStart hook prints a block of
   at most 12 lines from it, headed `STUCK WORKTREES (N)`, at the start of every session.
@@ -803,6 +806,13 @@ Four gaps the two-person trial left open after kit 39, closed.
 What this does not do: tell the first owner at the moment a second landing is refused against theirs (they see it
 when they next run `status --all`), flag two changes that merge cleanly but aim at goals that cannot both hold, or
 reserve a landing. A person is still a name a clone supplies; nothing here verifies it.
+
+## A land that was stopped half way (kit 56)
+
+`land` writes the session's own task record and handoff, stages them, then commits. If it is killed in between, run
+`land` again: when those two files are the only tracked changes and read exactly as the kit left them, it says so,
+finishes that close and goes on. Any other tracked change, a hand edit of the handoff included, is refused as before:
+commit it, then land.
 
 ## What the hooks enforce
 
